@@ -445,6 +445,12 @@ export class FleetModulePageComponent implements OnInit {
 
   displayCell(row: FleetRow, key: string): string {
     if (this.module === "contracts" && key === "contract_period") return this.contractPeriod(row);
+    if (this.module === "toll-accounts" && key === "customer_name") {
+      const customerName = row["customer_name"];
+      if (customerName != null && customerName !== "") return this.asText(customerName);
+      const customerId = this.asText(row["customer_id"]);
+      return this.lookups["customers"]?.find((customer) => customer.id === customerId)?.label ?? "—";
+    }
     const value = row[key];
     if (key === "change_data") return this.changeSummary(value);
     if (this.module === "drivers" && key === "assigned_vehicle_names") {
