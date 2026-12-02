@@ -1483,6 +1483,15 @@ async function handle(req, res) {
       }
       if (!assetId) return sendJson(res, 400, { error: "A vehicle ID is required." });
       if (req.method === "GET" && !recordId) return sendJson(res, 200, await readVehicleHistory(assetId, resource));
+      if (resource === "assignments" && req.method === "PUT" && recordId) {
+        const [existing] = await pool.execute(
+          "SELECT id FROM fleet_driver_assignments WHERE id = ? AND vehicle_id = ?",
+          [recordId, assetId],
+        );
+        if (!existing.length) return sendJson(res, 404, { error: "Vehicle driver assignment not found." });
+        const body = await readJson(req);
+        return sendJson(res, 200, await saveFleetModule("driver-assignments", recordId, { ...body, vehicle_id: assetId }, actor));
+      }
       if (req.method === "POST" && !recordId) return sendJson(res, 201, await saveVehicleHistory(assetId, resource, null, await readJson(req), actor));
       if (req.method === "PUT" && recordId) return sendJson(res, 200, await saveVehicleHistory(assetId, resource, recordId, await readJson(req), actor));
       if (req.method === "DELETE" && recordId) {
