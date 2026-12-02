@@ -9,6 +9,8 @@ CREATE TABLE IF NOT EXISTS sites (
   name VARCHAR(180) NOT NULL,
   site_type VARCHAR(60) NOT NULL DEFAULT 'Facility',
   address VARCHAR(500) NOT NULL DEFAULT '',
+  latitude DECIMAL(10, 7) NULL,
+  longitude DECIMAL(10, 7) NULL,
   status VARCHAR(40) NOT NULL DEFAULT 'Active',
   created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
@@ -41,7 +43,7 @@ CREATE TABLE IF NOT EXISTS assets (
   status VARCHAR(40) NOT NULL DEFAULT 'Active',
   created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   UNIQUE KEY assets_internal_asset_id_unique (internal_asset_id),
-  UNIQUE KEY assets_vin_unique (vin),
+  KEY assets_vin_idx (vin),
   UNIQUE KEY assets_external_ref_unique (external_ref),
   CONSTRAINT assets_site_fk FOREIGN KEY (site_id) REFERENCES sites(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
@@ -184,6 +186,7 @@ CREATE TABLE IF NOT EXISTS fieldline_users (
   email VARCHAR(254) NOT NULL,
   password_hash VARCHAR(255) NOT NULL,
   role VARCHAR(30) NOT NULL DEFAULT 'administrator',
+  must_change_password BOOLEAN NOT NULL DEFAULT FALSE,
   created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   UNIQUE KEY fieldline_users_email_unique (email)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;

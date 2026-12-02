@@ -18,7 +18,7 @@ ALTER TABLE assets
   ADD COLUMN lease_start_date DATE NULL AFTER acquisition_date,
   ADD COLUMN lease_end_date DATE NULL AFTER lease_start_date,
   ADD UNIQUE KEY assets_internal_asset_id_unique (internal_asset_id),
-  ADD UNIQUE KEY assets_vin_unique (vin);
+  ADD KEY assets_vin_idx (vin);
 
 UPDATE assets
 SET vehicle_type = CASE

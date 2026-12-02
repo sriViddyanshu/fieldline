@@ -5,6 +5,8 @@ import { FormsModule } from "@angular/forms";
 import { Input } from "@angular/core";
 import { catchError, of } from "rxjs";
 import { SECTIONS } from "../../navigation";
+import { TableScrollComponent } from "../../shared/table-scroll.component";
+import { formatDateInput, formatDateOnly } from "../../shared/date-display";
 
 type EntitySection = "sites" | "work-orders" | "incidents";
 type RecordRow = Record<string, string | number | null>;
@@ -43,7 +45,8 @@ const FIELDS: Record<EntitySection, Field[]> = {
 const HEADERS: Record<EntitySection, { key: string; label: string }[]> = {
   sites: [
     { key: "name", label: "Site" }, { key: "site_type", label: "Type" },
-    { key: "address", label: "Address" }, { key: "status", label: "Status" },
+    { key: "address", label: "Address" }, { key: "vehicle_names", label: "Vehicles" },
+    { key: "status", label: "Status" },
   ],
   "work-orders": [
     { key: "title", label: "Work order" }, { key: "asset_name", label: "Vehicle" },
@@ -66,7 +69,7 @@ const SINGULAR: Record<EntitySection, string> = {
 @Component({
   selector: "fieldline-records-page",
   standalone: true,
-  imports: [CommonModule, FormsModule],
+  imports: [CommonModule, FormsModule, TableScrollComponent],
   template: `
     <section class="page">
       <header class="page-head">
@@ -75,13 +78,16 @@ const SINGULAR: Record<EntitySection, string> = {
       </header>
       <div class="toolbar"><label class="search"><span aria-hidden="true">⌕</span><input [(ngModel)]="filterText" placeholder="Filter {{ section.label.toLowerCase() }}" aria-label="Filter records"></label><button class="primary" type="button" (click)="openForm()">＋ Add {{ singular }}</button></div>
       <p *ngIf="errorMessage" class="notice error" role="alert">{{ errorMessage }}</p>
-      <article class="panel table-panel">
-        <table *ngIf="filteredRows.length; else empty">
-          <thead><tr><th *ngFor="let header of headers">{{ header.label }}</th><th class="actions-heading">Actions</th></tr></thead>
-          <tbody><tr *ngFor="let row of filteredRows"><td *ngFor="let header of headers"><span [class]="header.key === 'status' ? 'state state-' + slug(row[header.key]) : ''">{{ displayValue(row[header.key]) }}</span></td><td class="actions-cell"><button class="text-button" type="button" (click)="openForm(row)">Edit</button><button class="text-button danger-text" type="button" (click)="remove(row)">Delete</button></td></tr></tbody>
-        </table>
+      <details id="manage" class="panel table-panel collapsible-panel" open>
+        <summary class="section-summary"><strong>{{ section.label }} records ({{ filteredRows.length }})</strong><span class="section-toggle-label"></span></summary>
+        <fieldline-table-scroll>
+          <table *ngIf="filteredRows.length; else empty">
+            <thead><tr><th *ngFor="let header of headers">{{ header.label }}</th><th class="actions-heading">Actions</th></tr></thead>
+            <tbody><tr *ngFor="let row of filteredRows"><td *ngFor="let header of headers"><span [class]="header.key === 'status' ? 'state state-' + slug(row[header.key]) : ''">{{ displayValue(row[header.key], header.key) }}</span></td><td class="actions-cell"><button class="text-button" type="button" (click)="openForm(row)">Edit</button><button class="text-button danger-text" type="button" (click)="remove(row)">Delete</button></td></tr></tbody>
+          </table>
+        </fieldline-table-scroll>
         <ng-template #empty><div class="empty-state"><div class="empty-icon">＋</div><h3>{{ filterText ? "No matching records" : "No " + section.label.toLowerCase() + " yet" }}</h3><p>{{ filterText ? "Try another search term." : "Create your first record to start organizing this workspace." }}</p><button *ngIf="!filterText" class="secondary" type="button" (click)="openForm()">Add {{ singular }}</button></div></ng-template>
-      </article>
+      </details>
       <div class="modal-backdrop" *ngIf="formOpen" (click)="closeForm()">
         <form class="modal" (ngSubmit)="save()" (click)="$event.stopPropagation()">
           <div class="modal-head"><div><p class="eyebrow">{{ editing ? "UPDATE RECORD" : "NEW RECORD" }}</p><h2>{{ editing ? "Edit " + singular : "Add " + singular }}</h2></div><button type="button" class="icon-button" aria-label="Close dialog" (click)="closeForm()">×</button></div>
@@ -125,7 +131,11 @@ export class RecordsComponent implements OnInit {
     return filter ? this.rows.filter((row) => Object.values(row).some((value) => String(value ?? "").toLowerCase().includes(filter))) : this.rows;
   }
 
-  displayValue(value: unknown): string { return value == null || value === "" ? "—" : String(value); }
+  displayValue(value: unknown, key?: string): string {
+    if (value == null || value === "") return "—";
+    const type = key ? this.fields.find((field) => field.key === key)?.type : undefined;
+    return type === "date" || key?.endsWith("_date") ? formatDateOnly(value) : String(value);
+  }
   slug(value: unknown): string { return String(value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-"); }
 
   selectOptions(field: Field): { value: string; label: string }[] {
@@ -136,7 +146,10 @@ export class RecordsComponent implements OnInit {
   openForm(row: RecordRow | null = null): void {
     this.editing = row;
     this.draft = {};
-    for (const field of this.fields) this.draft[field.key] = row ? String(row[field.key] ?? "") : "";
+    for (const field of this.fields) {
+      const value = row?.[field.key];
+      this.draft[field.key] = field.type === "date" && value != null ? formatDateInput(value) : String(value ?? "");
+    }
     if (!row) this.draft["status"] = this.entity === "sites" ? "Active" : "Open";
     this.errorMessage = "";
     this.formOpen = true;

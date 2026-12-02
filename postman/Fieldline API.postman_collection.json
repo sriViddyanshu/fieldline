@@ -189,6 +189,131 @@
           }
         },
         {
+          "name": "Toll violation notice counts",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/violation-notices/summary",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "violation-notices",
+                "summary"
+              ]
+            },
+            "description": "Returns total notice count and counts grouped by violation type. No session required; local API only."
+          }
+        },
+        {
+          "name": "List toll violation notices",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/violation-notices",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "violation-notices"
+              ]
+            },
+            "description": "Lists toll violation notices. No session required; local API only."
+          }
+        },
+        {
+          "name": "Filter toll violation notices by type",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/violation-notices?violationType=Unpaid%20toll",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "violation-notices"
+              ],
+              "query": [
+                {
+                  "key": "violationType",
+                  "value": "Unpaid toll"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Create toll violation notice",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/violation-notices",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "violation-notices"
+              ]
+            },
+            "description": "Creates a notice. No session required; local API only.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"Notice_Number\": \"N-12345\",\n  \"Owner\": \"Example Fleet\",\n  \"License_Plate\": \"ABC-1234\",\n  \"Vehicle\": \"Unit 17\",\n  \"Notice_date\": \"2026-11-23\",\n  \"Notice_Reason\": \"Unpaid toll\",\n  \"Amount\": \"42.50\",\n  \"Feedback\": \"Review the original notice and payment history.\",\n  \"Recommendation\": \"Verify before payment\",\n  \"Violation_Type\": \"Unpaid toll\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Update toll violation notice",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/violation-notices/{{recordId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "violation-notices",
+                "{{recordId}}"
+              ]
+            },
+            "description": "Updates supplied fields; empty strings and null clear a field. No session required; local API only.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"Violation_Type\": \"Unpaid toll\",\n  \"Recommendation\": \"Send for FMC review\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
           "name": "Sites options",
           "request": {
             "method": "GET",
@@ -1965,6 +2090,117 @@
               ]
             }
           }
+        },
+        {
+          "name": "Lookup vehicle and toll workflow by plate and VIN suffix",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/vehicles/lookup",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "vehicles",
+                "lookup"
+              ]
+            },
+            "description": "Requires an authenticated session. Matches plateNumber (ignoring spaces/hyphens) and vinLast4. Returns the vehicle, registration, and the complete read-only toll-violation bot-flow response under data.steps. Missing data is NA; related passage/case records are candidates because the request does not include a toll time or notice number.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"plateNumber\": \"ABC-1234\",\n  \"vinLast4\": \"1A23\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          }
+        },
+        {
+          "name": "Automation notice verification",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/automation/notice-verification",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "automation",
+                "notice-verification"
+              ]
+            },
+            "description": "Use POST from localhost; no browser login is required for the local API. Send the toll road, plaza/location and direction from the notice; the backend geocodes them to coordinates (or accept supplied tollLocation latitude/longitude). Supply noticeNumber, ISO-8601 noticeDateTime (passage time), optional noticeIssuedAt, noticeAmount, transactionReference, tollAccountReference, plateNumber and vinLast4. A Geotab point within 20 km of toll coordinates and within locationTimeToleranceMinutes (default 5) passes the location check. Successful payments count only when their payment date is on or after noticeIssuedAt, or noticeDateTime if issue date is omitted. Response includes vehicle association, location, sold/stolen, payment, duplicate and driver-assignment checks.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"plateNumber\": \"ABC-1234\",\n  \"vinLast4\": \"1A23\",\n  \"noticeNumber\": \"NOTICE-12345\",\n  \"noticeDateTime\": \"2026-09-14T08:42:16-07:00\",\n  \"noticeIssuedAt\": \"2026-09-23T09:00:00-07:00\",\n  \"noticeAmount\": 32,\n  \"tollLocation\": {\n    \"road\": \"SR-73\",\n    \"location\": \"Catalina View Mainline\",\n    \"direction\": \"Southbound\"\n  },\n  \"transactionReference\": \"SRC-DEMO-00000001\",\n  \"tollAccountReference\": \"TA-FP-24001\",\n  \"noticeReason\": \"Unmatched toll payment at notice processing time\",\n  \"locationTimeToleranceMinutes\": 5\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "Verification response when toll plaza geocoding is unavailable",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{baseUrl}}/api/automation/notice-verification",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "api",
+                    "automation",
+                    "notice-verification"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"plateNumber\": \"ABC-1234\",\n  \"vinLast4\": \"1A23\",\n  \"noticeNumber\": \"NOTICE-12345\",\n  \"noticeDateTime\": \"2026-09-14T08:42:16-07:00\",\n  \"noticeIssuedAt\": \"2026-09-23T09:00:00-07:00\",\n  \"noticeAmount\": 32,\n  \"tollLocation\": {\n    \"road\": \"SR-73\",\n    \"location\": \"Catalina View Mainline\",\n    \"direction\": \"Southbound\"\n  },\n  \"transactionReference\": \"SRC-DEMO-00000001\",\n  \"tollAccountReference\": \"TA-FP-24001\",\n  \"noticeReason\": \"Unmatched toll payment at notice processing time\",\n  \"locationTimeToleranceMinutes\": 5\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json"
+                }
+              ],
+              "cookie": [],
+              "body": "{\n  \"success\": true,\n  \"verificationId\": \"VER-example-id\",\n  \"noticeNumber\": \"NOTICE-12345\",\n  \"noticeDateTime\": \"2026-09-14T15:42:16.000Z\",\n  \"tollPassage\": {\n    \"road\": \"SR-73\",\n    \"location\": \"Catalina View Mainline\",\n    \"direction\": \"Southbound\",\n    \"transactionReference\": \"SRC-DEMO-00000001\",\n    \"tollAccountReference\": \"TA-FP-24001\",\n    \"noticeReason\": \"Unmatched toll payment at notice processing time\"\n  },\n  \"overallStatus\": \"LOCATION_REVIEW_REQUIRED\",\n  \"checks\": {\n    \"vehicleAssociation\": {\n      \"status\": \"MATCHED\",\n      \"vehicle\": {\n        \"id\": \"asset-id\",\n        \"name\": \"Fleet vehicle\",\n        \"vinLast4\": \"1A23\"\n      }\n    },\n    \"noticeMatch\": {\n      \"status\": \"MATCHED\",\n      \"noticeNumber\": \"NOTICE-12345\",\n      \"noticeAmount\": 32,\n      \"records\": [\n        {\n          \"amount\": 32,\n          \"amountMatchesInput\": true,\n          \"eventTimeMatches\": true\n        }\n      ]\n    },\n    \"tollLocation\": {\n      \"status\": \"TOLL_LOCATION_NOT_GEOCODED\",\n      \"thresholdMeters\": 20000,\n      \"thresholdKilometers\": 20,\n      \"timeToleranceMinutes\": 5,\n      \"distanceMeters\": null,\n      \"tollLocation\": {\n        \"road\": \"SR-73\",\n        \"location\": \"Catalina View Mainline\",\n        \"direction\": \"Southbound\",\n        \"coordinates\": null,\n        \"geocoding\": {\n          \"status\": \"NO_MATCH\",\n          \"source\": \"OpenStreetMap Nominatim\",\n          \"matchedName\": null,\n          \"displayName\": null,\n          \"osmType\": null,\n          \"category\": null,\n          \"type\": null,\n          \"importance\": null,\n          \"precision\": \"UNAVAILABLE\"\n        }\n      },\n      \"noticeCoordinates\": null,\n      \"geotabObservation\": null,\n      \"explanation\": \"The toll road and location could not be geocoded. No coordinate comparison was made.\"\n    },\n    \"saleOrTheft\": {\n      \"status\": \"NO_RELEVANT_EVENT_FOUND\"\n    },\n    \"payment\": {\n      \"status\": \"NOT_PAID\",\n      \"noticeAmount\": 32,\n      \"paidAmount\": 0,\n      \"paymentRecords\": [],\n      \"paidCaseStatusFound\": false,\n      \"paymentReferenceDate\": \"2026-09-23T16:00:00.000Z\",\n      \"paymentDateRule\": \"Only payments dated on or after noticeIssuedAt count toward this notice.\"\n    },\n    \"duplicate\": {\n      \"status\": \"NO_DUPLICATE_FOUND\",\n      \"exactNoticeExists\": false,\n      \"matchingCases\": []\n    },\n    \"driverAssignment\": {\n      \"status\": \"ASSIGNMENT_CONFIRMED\",\n      \"driverName\": \"Example driver\"\n    }\n  },\n  \"verifiedAt\": \"2026-09-14T15:43:00.000Z\"\n}"
+            }
+          ]
         },
         {
           "name": "Create vehicle",

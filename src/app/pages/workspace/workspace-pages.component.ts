@@ -157,15 +157,15 @@ const WORKSPACE_PAGES: Record<string, WorkspacePage> = {
   },
   administration: {
     eyebrow: "WORKSPACE ACCESS",
-    intro: "Review workspace access and administration. The initial release supports the first administrator account only.",
+    intro: "Manage workspace accounts and assign the access level each person needs.",
     stats: [
-      { label: "Signed-in account", value: "1", detail: "Current administrator" },
-      { label: "Roles", value: "1", detail: "Administrator" },
-      { label: "User management", value: "Not available", detail: "Additional accounts are not managed in-app yet" },
+      { label: "Available roles", value: "3", detail: "Admin, Asset Manager, Toll Agent" },
+      { label: "Account setup", value: "Temporary password", detail: "Users must replace it at first sign-in" },
+      { label: "Operational access", value: "Role-based", detail: "Enforced in the API and workspace navigation" },
     ],
     panels: [
-      { title: "Available today", description: "The initial account is created once through first-time setup.", items: ["Sign in using the configured administrator account", "Sign out from the workspace top bar", "Sessions expire after 12 hours"] },
-      { title: "Recommended next step", description: "Add user management before inviting more people.", items: ["Define roles and permissions", "Provide a secure account recovery workflow", "Enable HTTPS and secure cookies before remote access"] },
+      { title: "Role access", description: "Access follows the assigned role.", items: ["Asset Managers can manage operational records", "Toll Agents can manage Toll Accounts, Toll Account Balances, Toll Transactions, Violations & Disputes, Overview, vehicles, sites, fleet setup, and Geotab", "Admins manage user accounts and settings only; operational areas are restricted"] },
+      { title: "Account safeguards", description: "Protect temporary credentials and workspace access.", items: ["Share temporary passwords through a separate secure channel", "Require a password change at first sign-in", "Enable HTTPS and secure cookies before remote access"] },
     ],
     actionLabel: "Open settings",
     actionUrl: "/settings",
@@ -213,12 +213,12 @@ const WORKSPACE_PAGES: Record<string, WorkspacePage> = {
         <article class="stat-card" *ngFor="let stat of page.stats"><span>{{ stat.label }}</span><strong>{{ stat.value }}</strong><small>{{ stat.detail }}</small></article>
       </div>
       <div class="workspace-panels">
-        <article class="panel workspace-panel" *ngFor="let panel of page.panels">
-          <div class="panel-head"><div><h2>{{ panel.title }}</h2><p>{{ panel.description }}</p></div></div>
+        <details class="panel workspace-panel collapsible-panel" *ngFor="let panel of page.panels" open>
+          <summary class="section-summary"><span><strong>{{ panel.title }}</strong><small>{{ panel.description }}</small></span><span class="section-toggle-label"></span></summary>
           <ul class="workspace-list"><li *ngFor="let item of panel.items">{{ interpolate(item) }}</li></ul>
-        </article>
+        </details>
       </div>
-      <div class="workspace-actions"><a *ngIf="page.actionUrl" class="primary action-link" [routerLink]="page.actionUrl">{{ page.actionLabel }} <span aria-hidden="true">→</span></a><button *ngIf="section.id === 'diagnostics'" class="primary" type="button" (click)="checkHealth()">Retry health check</button><span class="workspace-note">This section has its own page and is ready to grow into a connected workflow.</span></div>
+      <div class="workspace-actions"><a *ngIf="page.actionUrl" class="primary action-link" [routerLink]="page.actionUrl" [fragment]="page.actionUrl === '/sites' ? 'manage' : null">{{ page.actionLabel }} <span aria-hidden="true">→</span></a><button *ngIf="section.id === 'diagnostics'" class="primary" type="button" (click)="checkHealth()">Retry health check</button><span class="workspace-note">This section has its own page and is ready to grow into a connected workflow.</span></div>
     </section>
   `,
 })

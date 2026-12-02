@@ -29,5 +29,11 @@ export const SECTIONS: Section[] = [
   { id: "incidents", label: "Incidents", group: "Operations", description: "Record operational issues and track them through resolution." },
   { id: "activity", label: "Activity log", group: "Operations", description: "Review append-only before-and-after history of vehicle and fleet record changes." },
   { id: "geotab", label: "Geotab", group: "Connections", description: "Import Geotab devices and review synchronized vehicle location and odometer telemetry." },
-  { id: "settings", label: "Settings", group: "Connections", description: "Adjust workspace preferences." },
+  { id: "settings", label: "Settings", group: "Account", description: "Manage your password and workspace preferences." },
+  { id: "administration", label: "User management", group: "Administration", description: "Create workspace accounts and assign access roles." },
 ];
+
+export const TOLL_AGENT_SECTION_IDS = new Set([
+  "overview", "vehicles", "sites", "customers", "contracts", "drivers", "geotab",
+  "toll-accounts", "toll-account-balances", "transactions", "violations", "settings",
+]);

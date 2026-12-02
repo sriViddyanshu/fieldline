@@ -1,18 +1,26 @@
 import { createServer } from "node:http";
 import { createReadStream, existsSync, mkdirSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
 import mysql from "mysql2/promise";
+import nodemailer from "nodemailer";
 import dotenv from "dotenv";
+import { verifyAutomationNotice } from "./automation-notice-verification.js";
 import { getGeotabOverview, startGeotabScheduler, syncGeotab } from "./geotab.js";
+import { apiAccessError } from "./role-access.js";
 import { VerificationInputError, verifyTollViolation } from "./toll-violation-verification.js";
+import { removeNoticeAttachment, resolveNoticeAttachment, saveNoticeAttachment } from "./notice-attachment.js";
+import { readNoticeRequest } from "./notice-request.js";
 
 const scrypt = promisify(scryptCallback);
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 dotenv.config({ path: join(root, ".env"), quiet: true });
 const staticDir = resolve(process.env.FIELDLINE_STATIC_DIR || join(root, "dist", "fieldline", "browser"));
+const noticeAttachmentDir = resolve(process.env.FIELDLINE_NOTICE_ATTACHMENT_DIR || join(root, "data", "notice-attachments"));
+const noticeRequestBodyLimit = 7 * 1024 * 1024;
 const port = Number(process.env.PORT || 3001);
 const dbName = process.env.DB_NAME || "fieldline";
 const sessionLifetimeSeconds = 12 * 60 * 60;
@@ -20,9 +28,49 @@ const failedLogins = new Map();
 const setupRequests = new Map();
 const passwordHashFormat = "scrypt";
 const dummyPasswordSalt = Buffer.from("fieldline-invalid-user-salt");
+const userRoles = new Set(["administrator", "asset_manager", "toll_account_agent"]);
 
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("PORT must be a valid TCP port");
 if (!/^[a-zA-Z0-9_]+$/.test(dbName)) throw new Error("DB_NAME may contain only letters, numbers, and underscores");
+
+function escapeHtml(value) {
+  return value.replace(/[&<>"']/g, (character) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    "\"": "&quot;",
+    "'": "&#39;",
+  })[character]);
+}
+
+async function sendTemporaryPasswordEmail({ name, email, password }) {
+  const host = process.env.SMTP_HOST?.trim();
+  const from = process.env.SMTP_FROM?.trim();
+  const port = Number(process.env.SMTP_PORT || 587);
+  const username = process.env.SMTP_USER;
+  const passwordSecret = process.env.SMTP_PASSWORD;
+  if (!host || !from || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("Email delivery is not configured. Set SMTP_HOST, SMTP_PORT, and SMTP_FROM before creating accounts.");
+  }
+  if (Boolean(username) !== Boolean(passwordSecret)) {
+    throw new Error("Email delivery authentication is incomplete. Set both SMTP_USER and SMTP_PASSWORD, or neither.");
+  }
+  const transporter = nodemailer.createTransport({
+    host,
+    port,
+    secure: process.env.SMTP_SECURE === "true" || port === 465,
+    requireTLS: port !== 465 && process.env.SMTP_SECURE !== "true",
+    ...(username ? { auth: { user: username, pass: passwordSecret } } : {}),
+  });
+  const safeName = escapeHtml(name);
+  await transporter.sendMail({
+    from,
+    to: email,
+    subject: "Your Fieldline temporary password",
+    text: `Hello ${name},\n\nYour Fieldline account is ready. Temporary password: ${password}\n\nSign in using this password and change it when prompted. If you did not expect this email, contact your workspace administrator.`,
+    html: `<p>Hello ${safeName},</p><p>Your Fieldline account is ready.</p><p><strong>Temporary password:</strong> <code>${password}</code></p><p>Sign in using this password and change it when prompted. If you did not expect this email, contact your workspace administrator.</p>`,
+  });
+}
 
 const pool = mysql.createPool({
   host: process.env.DB_HOST || "127.0.0.1",
@@ -113,14 +161,14 @@ const vehicleHistory = {
 const fleetModules = {
   customers: {
     table: "fleet_customers",
-    fields: ["account_number", "name", "operating_location", "contact_name", "email", "phone", "status"],
+    fields: ["account_number", "name", "operating_site_id", "contact_name", "email", "phone", "status"],
     required: ["name"],
-    nullable: ["account_number"],
+    nullable: ["account_number", "operating_site_id"],
     values: { status: ["Active", "Inactive"] },
   },
   contracts: {
     table: "fleet_contracts",
-    fields: ["customer_id", "contract_number", "start_date", "end_date", "covered_units", "toll_payer", "violation_payer", "maintenance_payer", "other_charge_payer", "rules_notes", "status"],
+    fields: ["customer_id", "contract_number", "start_date", "end_date", "toll_payer", "violation_payer", "maintenance_payer", "other_charge_payer", "rules_notes", "status"],
     required: ["customer_id", "contract_number"],
     nullable: ["start_date", "end_date"],
     values: { toll_payer: ["Customer", "FMC", "Owner", "Other"], violation_payer: ["Customer", "FMC", "Owner", "Other"], maintenance_payer: ["Customer", "FMC", "Owner", "Other"], other_charge_payer: ["Customer", "FMC", "Owner", "Other"], status: ["Draft", "Active", "Expired", "Terminated"] },
@@ -141,10 +189,16 @@ const fleetModules = {
   },
   "toll-accounts": {
     table: "toll_accounts",
-    fields: ["provider", "authority", "account_reference", "account_display_name", "account_holder_legal_name", "account_holder_type", "account_opened", "billing_method", "auto_replenishment", "auto_replenishment_threshold", "last_known_balance", "balance_as_of", "payment_method_status", "fmc_branch", "service_region", "portal_reference", "last_sync_at", "status", "notes"],
+    fields: ["customer_id", "provider", "authority", "account_reference", "account_display_name", "account_holder_legal_name", "account_holder_type", "account_opened", "billing_method", "auto_replenishment", "auto_replenishment_threshold", "last_known_balance", "balance_as_of", "payment_method_status", "fmc_branch", "service_region", "portal_reference", "last_sync_at", "status", "notes"],
     required: ["provider", "account_reference"],
-    nullable: ["account_opened", "auto_replenishment_threshold", "last_known_balance", "balance_as_of", "last_sync_at"],
+    nullable: ["customer_id", "account_opened", "auto_replenishment_threshold", "last_known_balance", "balance_as_of", "last_sync_at"],
     values: { status: ["Active", "Inactive", "Suspended", "Closed"], auto_replenishment: ["Yes", "No"] },
+  },
+  "toll-account-balances": {
+    table: "toll_account_balance_snapshots",
+    fields: ["toll_account_id", "account_holder", "account_status", "snapshot_at", "opening_balance", "replenishment_credits", "settled_toll_debits", "calculated_ending_balance", "source_ending_balance", "balance_difference", "reconciliation_result", "successful_toll_charges", "failed_attempts", "currency", "source_workbook"],
+    required: ["toll_account_id", "account_status", "snapshot_at", "opening_balance", "replenishment_credits", "settled_toll_debits", "calculated_ending_balance", "source_ending_balance", "balance_difference", "reconciliation_result", "successful_toll_charges", "failed_attempts", "currency"],
+    nullable: ["source_workbook"],
   },
   transponders: {
     table: "toll_transponders",
@@ -208,9 +262,13 @@ async function initializeSchema() {
   await pool.query("SELECT 1");
   try {
     await pool.query("SELECT setup_complete FROM fieldline_auth_config WHERE id = 1");
+    await pool.query("SELECT must_change_password FROM fieldline_users LIMIT 0");
   } catch (error) {
     if (error?.code === "ER_NO_SUCH_TABLE") {
       throw new Error("Authentication tables are missing. Ask a DBA to run database/schema.sql before starting Fieldline.");
+    }
+    if (error?.code === "ER_BAD_FIELD_ERROR") {
+      throw new Error("Role-based access schema is missing. Ask a DBA to run database/role-based-access-migration.sql.");
     }
     throw error;
   }
@@ -227,6 +285,15 @@ async function initializeSchema() {
   } catch (error) {
     if (error?.code === "ER_NO_SUCH_TABLE" || error?.code === "ER_BAD_FIELD_ERROR") {
       throw new Error("Vehicle fleet tables are missing. Ask a DBA to run database/vehicle-fleet-migration.sql, database/fleet-operations-migration.sql, and database/toll-payment-history-migration.sql, or use database/schema.sql for a fresh database.");
+    }
+    throw error;
+  }
+  try {
+    await pool.query("SELECT id FROM geotab_device_snapshots LIMIT 0");
+    await pool.query("SELECT asset_id FROM geotab_telemetry LIMIT 0");
+  } catch (error) {
+    if (error?.code === "ER_NO_SUCH_TABLE" || error?.code === "ER_BAD_FIELD_ERROR") {
+      throw new Error("Geotab device history schema is missing. Ask a DBA to run database/geotab-ingestion-migration.sql and database/geotab-device-history-migration.sql.");
     }
     throw error;
   }
@@ -275,12 +342,15 @@ function replaceMissingWithNA(value) {
   return value;
 }
 
-async function readJson(req) {
+async function readJson(req, maxBytes = 32_768) {
   const chunks = [];
   let length = 0;
   for await (const chunk of req) {
     length += chunk.length;
-    if (length > 32_768) throw Object.assign(new Error("Request body must be smaller than 32 KB"), { status: 413 });
+    if (length > maxBytes) {
+      const limitLabel = maxBytes === 32_768 ? "32 KB" : `${Math.floor(maxBytes / 1024 / 1024)} MB`;
+      throw Object.assign(new Error(`Request body must be smaller than ${limitLabel}`), { status: 413 });
+    }
     chunks.push(chunk);
   }
   try {
@@ -312,6 +382,45 @@ function cleanInput(body, definition) {
   return input;
 }
 
+function readCoveredVehicleIds(resource, body) {
+  if (resource !== "contracts" || !Object.hasOwn(body, "covered_vehicle_ids")) return undefined;
+  const values = body.covered_vehicle_ids;
+  if (!Array.isArray(values) || values.some((value) => typeof value !== "string" || !value.trim())) {
+    throw Object.assign(new Error("Covered vehicles must be a list of vehicle IDs."), { status: 400 });
+  }
+  const ids = values.map((value) => value.trim());
+  if (new Set(ids).size !== ids.length) {
+    throw Object.assign(new Error("A vehicle can only be listed once on a contract."), { status: 400 });
+  }
+  return ids;
+}
+
+async function ensureUniqueCurrentDriverAssignment(connection, assignmentId, assignment) {
+  if (assignment.status !== "Assigned" || assignment.assignment_end || !assignment.vehicle_id) return;
+
+  await connection.execute("SELECT id FROM assets WHERE id = ? FOR UPDATE", [assignment.vehicle_id]);
+  if (assignment.driver_id) {
+    await connection.execute("SELECT id FROM fleet_drivers WHERE id = ? FOR UPDATE", [assignment.driver_id]);
+  }
+  const [conflicts] = await connection.execute(
+    `SELECT id
+     FROM fleet_driver_assignments
+     WHERE status = 'Assigned'
+       AND assignment_end IS NULL
+       AND id <> ?
+       AND (vehicle_id = ? OR (? IS NOT NULL AND driver_id = ?))
+     LIMIT 1
+     FOR UPDATE`,
+    [assignmentId, assignment.vehicle_id, assignment.driver_id ?? null, assignment.driver_id ?? null],
+  );
+  if (conflicts.length) {
+    throw Object.assign(
+      new Error("A vehicle and driver can each have only one current assignment. End the existing assignment before creating another."),
+      { status: 409 },
+    );
+  }
+}
+
 function getSessionToken(req) {
   const cookies = req.headers.cookie?.split(";") ?? [];
   for (const cookie of cookies) {
@@ -337,7 +446,7 @@ async function authenticatedUser(req) {
   const token = getSessionToken(req);
   if (!token) return null;
   const [rows] = await pool.execute(
-    `SELECT u.id, u.display_name AS name, u.email, u.role
+    `SELECT u.id, u.display_name AS name, u.email, u.role, u.must_change_password
      FROM fieldline_sessions s
      JOIN fieldline_users u ON u.id = s.user_id
      WHERE s.token_hash = ? AND s.expires_at > CURRENT_TIMESTAMP(3)`,
@@ -356,7 +465,13 @@ async function createSession(userId, res) {
 }
 
 function publicUser(user) {
-  return { id: user.id, name: user.name, email: user.email, role: user.role };
+  return {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    role: user.role,
+    mustChangePassword: Boolean(Number(user.must_change_password ?? user.mustChangePassword ?? 0)),
+  };
 }
 
 async function hashPassword(password, salt = randomBytes(16)) {
@@ -384,8 +499,8 @@ function validateCredentials(body, requireName) {
   if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     throw Object.assign(new Error("Enter a valid email address."), { status: 400 });
   }
-  if (typeof password !== "string" || password.length < (requireName ? 12 : 1) || password.length > 128) {
-    throw Object.assign(new Error(requireName ? "Use a password with at least 12 characters." : "Enter your password."), { status: 400 });
+  if (typeof password !== "string" || password.length < (requireName ? 8 : 1) || password.length > 128) {
+    throw Object.assign(new Error(requireName ? "Use a password with at least 8 characters." : "Enter your password."), { status: 400 });
   }
   return { name, email, password };
 }
@@ -426,6 +541,92 @@ async function handleAuth(req, res, path) {
     if (!user) return sendJson(res, 401, { error: "Authentication required" });
     return sendJson(res, 200, { user: publicUser(user) });
   }
+  if (path === "/api/auth/change-password" && req.method === "POST") {
+    const user = await authenticatedUser(req);
+    if (!user) return sendJson(res, 401, { error: "Authentication required" });
+    const body = await readJson(req);
+    const currentPassword = body.currentPassword;
+    const newPassword = body.newPassword;
+    if (typeof currentPassword !== "string" || currentPassword.length > 128
+      || typeof newPassword !== "string" || newPassword.length < 8 || newPassword.length > 128) {
+      return sendJson(res, 400, { error: "Enter your current password and a new password with at least 8 characters." });
+    }
+    const [[account]] = await pool.execute(
+      "SELECT password_hash FROM fieldline_users WHERE id = ?",
+      [user.id],
+    );
+    if (!account || !(await verifyPassword(currentPassword, account.password_hash))) {
+      return sendJson(res, 401, { error: "Current password is incorrect." });
+    }
+    await pool.execute(
+      "UPDATE fieldline_users SET password_hash = ?, must_change_password = FALSE WHERE id = ?",
+      [await hashPassword(newPassword), user.id],
+    );
+    return sendJson(res, 200, {
+      user: publicUser({ ...user, must_change_password: false }),
+    });
+  }
+  if (path === "/api/auth/users") {
+    const user = await authenticatedUser(req);
+    if (!user) return sendJson(res, 401, { error: "Authentication required" });
+    if (user.role !== "administrator") return sendJson(res, 403, { error: "Administrator access required." });
+    if (req.method === "GET") {
+      const [users] = await pool.query(
+        "SELECT id, display_name AS name, email, role, created_at FROM fieldline_users ORDER BY display_name, email",
+      );
+      return sendJson(res, 200, users);
+    }
+    if (req.method === "POST") {
+      const body = await readJson(req);
+      const name = String(body.name ?? "").trim();
+      const email = String(body.email ?? "").trim().toLowerCase();
+      const role = body.role;
+      if (!name || name.length > 120) {
+        return sendJson(res, 400, { error: "Enter a name (up to 120 characters)." });
+      }
+      if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return sendJson(res, 400, { error: "Enter a valid email address." });
+      }
+      if (!userRoles.has(role)) return sendJson(res, 400, { error: "Choose a valid user role." });
+      const temporaryPassword = randomBytes(18).toString("base64url");
+      const id = randomUUID();
+      const connection = await pool.getConnection();
+      try {
+        await connection.beginTransaction();
+        await connection.execute(
+          "INSERT INTO fieldline_users (id, display_name, email, password_hash, role, must_change_password) VALUES (?, ?, ?, ?, ?, TRUE)",
+          [id, name, email, await hashPassword(temporaryPassword), role],
+        );
+        await connection.commit();
+      } catch (error) {
+        await connection.rollback();
+        if (error?.code === "ER_DUP_ENTRY") {
+          return sendJson(res, 409, { error: "An account with that email already exists." });
+        }
+        throw error;
+      } finally {
+        connection.release();
+      }
+      let emailSent = false;
+      let emailError = null;
+      try {
+        await sendTemporaryPasswordEmail({ name, email, password: temporaryPassword });
+        emailSent = true;
+      } catch (error) {
+        process.stderr.write(`Temporary password email delivery failed: ${error.message}\n`);
+        emailError = error.message.startsWith("Email delivery")
+          ? error.message
+          : "Email delivery failed. Share the temporary password manually.";
+      }
+      return sendJson(res, 201, {
+        user: { id, name, email, role },
+        temporaryPassword,
+        emailSent,
+        emailError,
+      });
+    }
+    return sendJson(res, 405, { error: "Method not allowed." });
+  }
   if (path === "/api/auth/logout" && req.method === "POST") {
     const token = getSessionToken(req);
     if (token) await pool.execute("DELETE FROM fieldline_sessions WHERE token_hash = ?", [hashToken(token)]);
@@ -447,12 +648,12 @@ async function handleAuth(req, res, path) {
       }
       const id = randomUUID();
       await connection.execute(
-        "INSERT INTO fieldline_users (id, display_name, email, password_hash, role) VALUES (?, ?, ?, ?, 'administrator')",
+        "INSERT INTO fieldline_users (id, display_name, email, password_hash, role, must_change_password) VALUES (?, ?, ?, ?, 'administrator', FALSE)",
         [id, name, email, passwordHash],
       );
       await connection.execute("UPDATE fieldline_auth_config SET setup_complete = TRUE WHERE id = 1");
       await connection.commit();
-      user = { id, name, email, role: "administrator" };
+      user = { id, name, email, role: "administrator", must_change_password: false };
     } catch (error) {
       await connection.rollback();
       if (error?.code === "ER_DUP_ENTRY") {
@@ -469,7 +670,7 @@ async function handleAuth(req, res, path) {
     if (loginIsLimited(req)) return sendJson(res, 429, { error: "Too many sign-in attempts. Try again in 15 minutes." });
     const { email, password } = validateCredentials(await readJson(req), false);
     const [rows] = await pool.execute(
-      "SELECT id, display_name AS name, email, password_hash, role FROM fieldline_users WHERE email = ?",
+      "SELECT id, display_name AS name, email, password_hash, role, must_change_password FROM fieldline_users WHERE email = ?",
       [email],
     );
     const user = rows[0];
@@ -488,9 +689,44 @@ async function handleAuth(req, res, path) {
 }
 
 async function readTable(entity) {
+  if (entity === "sites") {
+    const [rows] = await pool.query(`
+      SELECT s.*, COALESCE(v.vehicle_names, '') AS vehicle_names
+      FROM sites s
+      LEFT JOIN (
+        SELECT site_id, GROUP_CONCAT(DISTINCT name ORDER BY name SEPARATOR ', ') AS vehicle_names
+        FROM assets
+        WHERE site_id IS NOT NULL
+        GROUP BY site_id
+      ) v ON v.site_id = s.id
+      ORDER BY s.created_at DESC
+    `);
+    return rows;
+  }
   if (entity === "assets") {
     const [rows] = await pool.query(`
-      SELECT a.*, s.name AS site_name
+      SELECT a.*, s.name AS site_name,
+             COALESCE(
+               (SELECT c.name
+                FROM fleet_contract_vehicles cv
+                JOIN fleet_contracts fc ON fc.id = cv.contract_id AND fc.status = 'Active'
+                JOIN fleet_customers c ON c.id = fc.customer_id
+                WHERE cv.vehicle_id = a.id
+                ORDER BY fc.updated_at DESC, fc.contract_number
+                LIMIT 1),
+               (SELECT c.name
+                FROM fleet_driver_assignments da
+                JOIN fleet_customers c ON c.id = da.customer_id
+                WHERE da.vehicle_id = a.id AND da.status = 'Assigned' AND da.assignment_end IS NULL
+                ORDER BY da.assignment_start DESC
+                LIMIT 1)
+             ) AS customer_name,
+             (SELECT d.name
+              FROM fleet_driver_assignments da
+              JOIN fleet_drivers d ON d.id = da.driver_id
+              WHERE da.vehicle_id = a.id AND da.status = 'Assigned' AND da.assignment_end IS NULL
+              ORDER BY da.assignment_start DESC
+              LIMIT 1) AS assigned_driver_name
       FROM assets a LEFT JOIN sites s ON s.id = a.site_id
       WHERE a.vehicle_type IN ('Truck', 'Car', 'Trailer', 'Equipment') OR a.category = 'Vehicle'
       ORDER BY a.created_at DESC
@@ -611,6 +847,29 @@ async function writeFleetActivity(connection, actor, { vehicleId = null, entityT
 
 async function readVehicleHistory(assetId, resource) {
   await ensureVehicle(assetId);
+  if (resource === "assignments") {
+    const [rows] = await pool.execute(
+      `SELECT da.id, a.id AS asset_id,
+              COALESCE(da.customer_id, fc.customer_id) AS customer_id,
+              COALESCE(da.contract_id, fc.id) AS contract_id,
+              da.driver_id,
+              CASE WHEN da.id IS NULL OR da.driver_id IS NULL THEN 'Driver needed' ELSE da.status END AS assignment_status,
+              c.name AS customer, COALESCE(assignment_contract.contract_number, fc.contract_number) AS contract,
+              d.name AS assigned_driver, da.assignment_start, da.assignment_end, da.handover_notes
+       FROM assets a
+       LEFT JOIN fleet_contract_vehicles cv ON cv.vehicle_id = a.id
+       LEFT JOIN fleet_contracts fc ON fc.id = cv.contract_id AND fc.status = 'Active'
+       LEFT JOIN fleet_driver_assignments da
+         ON da.vehicle_id = a.id AND da.status = 'Assigned' AND da.assignment_end IS NULL
+       LEFT JOIN fleet_customers c ON c.id = COALESCE(da.customer_id, fc.customer_id)
+       LEFT JOIN fleet_contracts assignment_contract ON assignment_contract.id = da.contract_id
+       LEFT JOIN fleet_drivers d ON d.id = da.driver_id
+       WHERE a.id = ? AND (fc.id IS NOT NULL OR da.id IS NOT NULL)
+       ORDER BY da.assignment_start DESC`,
+      [assetId],
+    );
+    return rows;
+  }
   const definition = vehicleHistory[resource];
   const sortField = {
     ownership: "effective_start",
@@ -786,14 +1045,45 @@ async function deleteRow(entity, id, actor) {
 
 async function readFleetModule(resource) {
   const joins = {
-    customers: "SELECT c.* FROM fleet_customers c ORDER BY c.updated_at DESC",
-    contracts: "SELECT c.*, f.name AS customer_name FROM fleet_contracts c JOIN fleet_customers f ON f.id = c.customer_id ORDER BY c.updated_at DESC",
-    drivers: "SELECT d.*, c.name AS customer_name FROM fleet_drivers d LEFT JOIN fleet_customers c ON c.id = d.customer_id ORDER BY d.updated_at DESC",
+    customers: `SELECT c.id, c.account_number, c.name, c.operating_site_id,
+                       COALESCE(NULLIF(s.address, ''), NULLIF(s.name, ''), c.operating_location) AS operating_location,
+                       c.contact_name, c.email, c.phone, c.status, c.created_at, c.updated_at
+                FROM fleet_customers c LEFT JOIN sites s ON s.id = c.operating_site_id
+                ORDER BY c.updated_at DESC`,
+    contracts: `SELECT c.*, f.name AS customer_name,
+                       COALESCE((SELECT JSON_ARRAYAGG(cv.vehicle_id) FROM fleet_contract_vehicles cv WHERE cv.contract_id = c.id), JSON_ARRAY()) AS covered_vehicle_ids,
+                       COALESCE((SELECT JSON_ARRAYAGG(v.name) FROM fleet_contract_vehicles cv JOIN assets v ON v.id = cv.vehicle_id
+                                 WHERE cv.contract_id = c.id), JSON_ARRAY()) AS covered_vehicle_names,
+                       (SELECT COUNT(*) FROM fleet_contract_vehicles cv WHERE cv.contract_id = c.id) AS covered_vehicle_count
+                FROM fleet_contracts c JOIN fleet_customers f ON f.id = c.customer_id
+                ORDER BY c.updated_at DESC`,
+    drivers: `SELECT d.*, c.name AS customer_name,
+                     COALESCE((SELECT JSON_ARRAYAGG(v.name)
+                               FROM fleet_driver_assignments da
+                               JOIN assets v ON v.id = da.vehicle_id
+                               WHERE da.driver_id = d.id
+                                 AND da.status = 'Assigned'
+                                 AND da.assignment_end IS NULL), JSON_ARRAY()) AS assigned_vehicle_names
+              FROM fleet_drivers d
+              LEFT JOIN fleet_customers c ON c.id = d.customer_id
+              ORDER BY d.updated_at DESC`,
     "driver-assignments": "SELECT a.*, v.name AS vehicle_name, d.name AS driver_name, c.name AS customer_name, f.contract_number FROM fleet_driver_assignments a JOIN assets v ON v.id = a.vehicle_id LEFT JOIN fleet_drivers d ON d.id = a.driver_id LEFT JOIN fleet_customers c ON c.id = a.customer_id LEFT JOIN fleet_contracts f ON f.id = a.contract_id ORDER BY a.assignment_start DESC",
-    "toll-accounts": "SELECT ta.*, DATE_FORMAT(ta.account_opened, '%Y-%m-%d') AS account_opened, DATE_FORMAT(ta.balance_as_of, '%Y-%m-%d %H:%i:%s') AS balance_as_of, DATE_FORMAT(ta.last_sync_at, '%Y-%m-%d %H:%i:%s') AS last_sync_at FROM toll_accounts ta ORDER BY ta.updated_at DESC",
+    "toll-accounts": "SELECT ta.*, c.name AS customer_name, DATE_FORMAT(ta.account_opened, '%Y-%m-%d') AS account_opened, DATE_FORMAT(ta.balance_as_of, '%Y-%m-%d %H:%i:%s') AS balance_as_of, DATE_FORMAT(ta.last_sync_at, '%Y-%m-%d %H:%i:%s') AS last_sync_at FROM toll_accounts ta LEFT JOIN fleet_customers c ON c.id = ta.customer_id ORDER BY ta.updated_at DESC",
     "toll-payment-history": "SELECT p.payment_reference, t.transaction_reference, p.related_notice_number, v.name AS vehicle_name, p.plate_number, a.account_reference, p.passage_at, p.payment_at, p.payment_type, p.payment_status, p.amount, p.currency, p.provider_payment_reference, p.ledger_entry_reference, p.exception_code, p.investigation_notes FROM toll_payment_events p JOIN toll_transactions t ON t.id = p.transaction_id JOIN assets v ON v.id = p.vehicle_id JOIN toll_accounts a ON a.id = p.toll_account_id ORDER BY p.payment_at DESC",
     "toll-account-ledger": "SELECT l.ledger_reference, a.account_reference, l.occurred_at, l.entry_type, l.transaction_reference, l.payment_reference, v.name AS vehicle_name, l.external_reference, l.signed_amount, l.running_balance, l.currency, l.notes FROM toll_account_ledger l JOIN toll_accounts a ON a.id = l.toll_account_id LEFT JOIN assets v ON v.id = l.vehicle_id ORDER BY l.occurred_at DESC, l.ledger_reference",
-    "toll-account-balances": "SELECT a.account_reference, b.account_holder, b.account_status, b.snapshot_at, b.opening_balance, b.replenishment_credits, b.settled_toll_debits, b.calculated_ending_balance, b.source_ending_balance, b.balance_difference, b.reconciliation_result, b.successful_toll_charges, b.failed_attempts, b.currency FROM toll_account_balance_snapshots b JOIN toll_accounts a ON a.id = b.toll_account_id ORDER BY b.snapshot_at DESC, a.account_reference",
+    "toll-account-balances": `SELECT b.id, b.toll_account_id, a.account_reference, b.account_holder, b.account_status, b.snapshot_at, b.opening_balance, b.replenishment_credits, b.settled_toll_debits, b.calculated_ending_balance, b.source_ending_balance, b.balance_difference, b.reconciliation_result, b.successful_toll_charges, b.failed_attempts, b.currency, b.source_workbook, COALESCE(vehicles.vehicle_count, 0) AS vehicle_count, COALESCE(vehicles.vehicle_names, '') AS vehicle_names
+      FROM toll_account_balance_snapshots b
+      JOIN toll_accounts a ON a.id = b.toll_account_id
+      LEFT JOIN (
+        SELECT transponder.toll_account_id,
+               COUNT(DISTINCT transponder.vehicle_id) AS vehicle_count,
+               GROUP_CONCAT(DISTINCT vehicle.name ORDER BY vehicle.name SEPARATOR ', ') AS vehicle_names
+        FROM toll_transponders transponder
+        JOIN assets vehicle ON vehicle.id = transponder.vehicle_id
+        WHERE transponder.status = 'Active' AND transponder.effective_end IS NULL
+        GROUP BY transponder.toll_account_id
+      ) vehicles ON vehicles.toll_account_id = b.toll_account_id
+      ORDER BY b.snapshot_at DESC, a.account_reference`,
     transponders: "SELECT t.*, a.provider AS provider_name, v.name AS vehicle_name FROM toll_transponders t JOIN toll_accounts a ON a.id = t.toll_account_id LEFT JOIN assets v ON v.id = t.vehicle_id ORDER BY t.updated_at DESC",
     transactions: "SELECT t.*, a.provider AS provider_name, v.name AS vehicle_name FROM toll_transactions t LEFT JOIN toll_accounts a ON a.id = t.toll_account_id LEFT JOIN assets v ON v.id = t.vehicle_id ORDER BY t.toll_at DESC",
     violations: "SELECT c.*, v.name AS vehicle_name, t.transaction_reference, p.payment_reference FROM toll_violations c LEFT JOIN assets v ON v.id = c.vehicle_id LEFT JOIN toll_transactions t ON t.id = c.transaction_id LEFT JOIN toll_payment_events p ON p.id = c.payment_event_id ORDER BY c.updated_at DESC",
@@ -809,9 +1099,10 @@ async function readFleetModule(resource) {
 
 async function saveFleetModule(resource, id, body, actor) {
   const definition = fleetModules[resource];
+  const coveredVehicleIds = readCoveredVehicleIds(resource, body);
   const input = cleanInput(body, definition);
   const defaults = {
-    contracts: { covered_units: "", rules_notes: "" },
+    contracts: { rules_notes: "" },
     "driver-assignments": { handover_notes: "" },
     violations: { event_details: "", recommendation: "" },
     payments: { reconciliation_notes: "" },
@@ -819,12 +1110,38 @@ async function saveFleetModule(resource, id, body, actor) {
     approvals: { notes: "" },
   }[resource] ?? {};
   for (const [field, value] of Object.entries(defaults)) if (input[field] === undefined) input[field] = value;
+  if (resource === "contracts" && !id) input.covered_units = "";
   for (const [field, values] of Object.entries(definition.values ?? {})) {
     if (!values.includes(input[field])) throw Object.assign(new Error(`Choose a valid ${field.replaceAll("_", " ")}.`), { status: 400 });
   }
   for (const field of ["amount", "cost", "due_mileage", "distance"]) {
     if (input[field] != null && (!Number.isFinite(Number(input[field])) || Number(input[field]) < 0)) {
       throw Object.assign(new Error(`${field.replaceAll("_", " ")} must be zero or greater.`), { status: 400 });
+    }
+    if (resource === "toll-account-balances") {
+      const nonNegativeFields = [
+        "opening_balance", "replenishment_credits", "settled_toll_debits",
+        "calculated_ending_balance", "source_ending_balance",
+      ];
+      for (const field of [...nonNegativeFields, "balance_difference", "successful_toll_charges", "failed_attempts"]) {
+        if (input[field] != null && !Number.isFinite(Number(input[field]))) {
+          throw Object.assign(new Error(`${field.replaceAll("_", " ")} must be a valid number.`), { status: 400 });
+        }
+      }
+      for (const field of nonNegativeFields) {
+        if (Number(input[field]) < 0) {
+          throw Object.assign(new Error(`${field.replaceAll("_", " ")} must be zero or greater.`), { status: 400 });
+        }
+      }
+      for (const field of ["successful_toll_charges", "failed_attempts"]) {
+        if (!Number.isInteger(Number(input[field])) || Number(input[field]) < 0) {
+          throw Object.assign(new Error(`${field.replaceAll("_", " ")} must be a non-negative whole number.`), { status: 400 });
+        }
+      }
+      input.currency = input.currency.toUpperCase();
+      if (!/^[A-Z]{3}$/.test(input.currency)) {
+        throw Object.assign(new Error("Currency must be a three-letter currency code."), { status: 400 });
+      }
     }
   }
   for (const field of ["evidence_link", "receipt_link"]) {
@@ -833,29 +1150,70 @@ async function saveFleetModule(resource, id, body, actor) {
     }
   }
   if (input.vehicle_id) await ensureVehicle(input.vehicle_id);
+  if (resource === "toll-accounts" && input.customer_id) {
+    const [customers] = await pool.execute("SELECT id FROM fleet_customers WHERE id = ?", [input.customer_id]);
+    if (!customers.length) throw Object.assign(new Error("The selected toll account customer does not exist."), { status: 400 });
+  }
 
   const connection = await pool.getConnection();
   const rowId = id || randomUUID();
   try {
     await connection.beginTransaction();
+    if (coveredVehicleIds !== undefined && coveredVehicleIds.length) {
+      const placeholders = coveredVehicleIds.map(() => "?").join(", ");
+      const [vehicles] = await connection.execute(
+        `SELECT id FROM assets WHERE id IN (${placeholders}) AND (vehicle_type IN ('Truck', 'Car', 'Trailer', 'Equipment') OR category = 'Vehicle')`,
+        coveredVehicleIds,
+      );
+      if (vehicles.length !== coveredVehicleIds.length) {
+        throw Object.assign(new Error("Choose valid fleet vehicles for this contract."), { status: 400 });
+      }
+    }
     let before = null;
     if (id) {
       const [existing] = await connection.execute(`SELECT * FROM \`${definition.table}\` WHERE id = ?`, [id]);
       if (!existing.length) throw Object.assign(new Error("Record not found."), { status: 404 });
       before = existing[0];
+      if (resource === "driver-assignments") {
+        await ensureUniqueCurrentDriverAssignment(connection, rowId, { ...before, ...input });
+      }
       const keys = Object.keys(input);
       if (!keys.length) throw Object.assign(new Error("Provide at least one field to update."), { status: 400 });
-      const assignments = [...keys.map((key) => `\`${key}\` = ?`), "updated_at = CURRENT_TIMESTAMP(3)"].join(", ");
+      const assignments = [
+        ...keys.map((key) => `\`${key}\` = ?`),
+        ...(resource === "toll-account-balances" ? [] : ["updated_at = CURRENT_TIMESTAMP(3)"]),
+      ].join(", ");
       await connection.execute(`UPDATE \`${definition.table}\` SET ${assignments} WHERE id = ?`, [...keys.map((key) => input[key]), id]);
     } else {
+      if (resource === "driver-assignments") {
+        await ensureUniqueCurrentDriverAssignment(connection, rowId, input);
+      }
       const keys = ["id", ...Object.keys(input)];
       await connection.execute(
         `INSERT INTO \`${definition.table}\` (${keys.map((key) => `\`${key}\``).join(", ")}) VALUES (${keys.map(() => "?").join(", ")})`,
         [rowId, ...Object.values(input)],
       );
     }
+    if (resource === "contracts" && coveredVehicleIds !== undefined) {
+      await connection.execute("DELETE FROM fleet_contract_vehicles WHERE contract_id = ?", [rowId]);
+      for (const vehicleId of coveredVehicleIds) {
+        await connection.execute(
+          "INSERT INTO fleet_contract_vehicles (contract_id, vehicle_id) VALUES (?, ?)",
+          [rowId, vehicleId],
+        );
+      }
+    }
     const [rows] = await connection.execute(`SELECT * FROM \`${definition.table}\` WHERE id = ?`, [rowId]);
     const saved = rows[0];
+    if (resource === "contracts") {
+      const [coveredVehicles] = await connection.execute(
+        "SELECT cv.vehicle_id, v.name FROM fleet_contract_vehicles cv JOIN assets v ON v.id = cv.vehicle_id WHERE cv.contract_id = ? ORDER BY v.name",
+        [rowId],
+      );
+      saved.covered_vehicle_ids = coveredVehicles.map((vehicle) => vehicle.vehicle_id);
+      saved.covered_vehicle_names = coveredVehicles.map((vehicle) => vehicle.name);
+      saved.covered_vehicle_count = coveredVehicles.length;
+    }
     let vehicleId = saved.vehicle_id ?? null;
     if (!vehicleId && saved.transaction_id) {
       const [transactions] = await connection.execute("SELECT vehicle_id FROM toll_transactions WHERE id = ?", [saved.transaction_id]);
@@ -958,10 +1316,13 @@ function serveStatic(res, pathname) {
   createReadStream(target).pipe(res);
 }
 
+
+
 async function handle(req, res) {
+  let path = "";
   try {
     const url = new URL(req.url || "/", "http://127.0.0.1");
-    const path = url.pathname;
+    path = url.pathname;
     let actor = null;
     if (path === "/api/health" && req.method === "GET") {
       await pool.query("SELECT 1");
@@ -971,12 +1332,21 @@ async function handle(req, res) {
       const response = await handleAuth(req, res, path);
       if (response !== null) return response;
     }
-    const publicNoticeApi = path === "/api/violation-notices"
-      || path === "/api/violation-notices/summary"
-      || /^\/api\/violation-notices\/[^/]+$/.test(path);
-    if (path.startsWith("/api/") && !publicNoticeApi) {
+    const localAutomationEndpoint = path === "/api/automation/notice-verification";
+    if (localAutomationEndpoint && !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress)) {
+      return sendJson(res, 403, { error: "This automation endpoint is available only from the local machine." });
+    }
+    const localUnauthenticatedNoticeCreate = path === "/api/violation-notices"
+      && req.method === "POST"
+      && ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress);
+    if (path.startsWith("/api/") && !localAutomationEndpoint && !localUnauthenticatedNoticeCreate) {
       const user = await authenticatedUser(req);
       if (!user) return sendJson(res, 401, { error: "Authentication required" });
+      if (Number(user.must_change_password) === 1) {
+        return sendJson(res, 403, { error: "Change your temporary password before using Fieldline." });
+      }
+      const accessError = apiAccessError(user.role, path);
+      if (accessError) return sendJson(res, 403, { error: accessError });
       actor = user;
     }
     if (path === "/api/geotab") {
@@ -1343,6 +1713,10 @@ async function handle(req, res) {
       if (req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed." });
       return sendJson(res, 200, await verifyTollViolation(pool, await readJson(req)));
     }
+    if (path === "/api/automation/notice-verification") {
+      if (req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed." });
+      return sendJson(res, 200, await verifyAutomationNotice(pool, await readJson(req)));
+    }
     if (path === "/api/violation-notices/summary" && req.method === "GET") {
       const [[totals], [categories]] = await Promise.all([
         pool.query("SELECT COUNT(*) AS count FROM `Violation_Notice`"),
@@ -1361,6 +1735,30 @@ async function handle(req, res) {
         })),
       });
     }
+    const noticeAttachmentMatch = path.match(/^\/api\/violation-notices\/([^/]+)\/attachment$/);
+    if (noticeAttachmentMatch && req.method === "GET") {
+      const noticeId = decodeURIComponent(noticeAttachmentMatch[1]);
+      const [[notice]] = await pool.execute(
+        "SELECT attachment_storage_name, attachment_name, attachment_type FROM `Violation_Notice` WHERE id = ?",
+        [noticeId],
+      );
+      if (!notice?.attachment_storage_name) return sendJson(res, 404, { error: "This notice has no attachment." });
+      const filePath = resolveNoticeAttachment(notice.attachment_storage_name, noticeAttachmentDir);
+      if (!existsSync(filePath)) return sendJson(res, 404, { error: "Notice attachment file is missing." });
+      const file = await readFile(filePath);
+      const encodedName = encodeURIComponent(notice.attachment_name || "notice");
+      res.writeHead(200, {
+        "Content-Type": notice.attachment_type,
+        "Content-Length": file.length,
+        "Content-Disposition": `inline; filename="notice"; filename*=UTF-8''${encodedName}`,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "SAMEORIGIN",
+        "Referrer-Policy": "same-origin",
+      });
+      res.end(file);
+      return;
+    }
     const noticeMatch = path.match(/^\/api\/violation-notices(?:\/([^/]+))?$/);
     if (noticeMatch) {
       const id = noticeMatch[1] ? decodeURIComponent(noticeMatch[1]) : null;
@@ -1372,7 +1770,7 @@ async function handle(req, res) {
           : violationType ? "WHERE TRIM(Violation_Type) = ?" : "";
         const [rows] = await pool.execute(
           `SELECT id, Notice_Number, Owner, License_Plate, Vehicle, Notice_date, Notice_Reason,
-                  Amount, Feedback, Recommendation, Violation_Type, created_at
+                  Amount, Feedback, Recommendation, Violation_Type, attachment_name, attachment_type, created_at
            FROM \`Violation_Notice\` ${where}
            ORDER BY created_at DESC, id`,
           violationType && !unclassified ? [violationType] : [],
@@ -1380,30 +1778,112 @@ async function handle(req, res) {
         return sendJson(res, 200, rows);
       }
       if (req.method === "POST" && !id) {
-        const body = cleanViolationNotice(await readJson(req));
+        const requestBody = (await readNoticeRequest(req, noticeRequestBodyLimit)) ?? await readJson(req, noticeRequestBodyLimit);
+        const { attachment, ...noticeInput } = requestBody;
+        const body = cleanViolationNotice(noticeInput);
         const recordId = randomUUID();
-        const columns = Object.keys(violationNoticeFields);
-        const values = columns.map((key) => body[key] ?? null);
-        await pool.execute(
-          `INSERT INTO \`Violation_Notice\` (id, ${columns.map((key) => `\`${key}\``).join(", ")})
-           VALUES (?, ${columns.map(() => "?").join(", ")})`,
-          [recordId, ...values],
-        );
-        const [rows] = await pool.execute("SELECT * FROM `Violation_Notice` WHERE id = ?", [recordId]);
-        return sendJson(res, 201, rows[0]);
+        const connection = await pool.getConnection();
+        let savedAttachment = null;
+        let rows;
+        const columns = [
+          ...Object.keys(violationNoticeFields),
+          "attachment_storage_name",
+          "attachment_name",
+          "attachment_type",
+        ];
+        const values = [
+          ...Object.keys(violationNoticeFields).map((key) => body[key] ?? null),
+        ];
+        try {
+          if (attachment !== undefined && attachment !== null) {
+            savedAttachment = await saveNoticeAttachment(attachment, noticeAttachmentDir);
+          }
+          values.push(savedAttachment?.storageName ?? null, savedAttachment?.fileName ?? null, savedAttachment?.contentType ?? null);
+          await connection.beginTransaction();
+          await connection.execute(
+            `INSERT INTO \`Violation_Notice\` (id, ${columns.map((key) => `\`${key}\``).join(", ")})
+             VALUES (?, ${columns.map(() => "?").join(", ")})`,
+            [recordId, ...values],
+          );
+          [rows] = await connection.execute("SELECT * FROM `Violation_Notice` WHERE id = ?", [recordId]);
+          const { attachment_storage_name: _storageName, ...activityRecord } = rows[0];
+          await writeFleetActivity(connection, actor, {
+            entityType: "violation_notice",
+            entityId: recordId,
+            action: "create",
+            after: activityRecord,
+          });
+          await connection.commit();
+        } catch (error) {
+          await connection.rollback();
+          if (savedAttachment) await removeNoticeAttachment(savedAttachment.storageName, noticeAttachmentDir);
+          throw error;
+        } finally {
+          connection.release();
+        }
+        const { attachment_storage_name: _storageName, ...response } = rows[0];
+        return sendJson(res, 201, response);
       }
       if (req.method === "PUT" && id) {
-        const body = cleanViolationNotice(await readJson(req));
+        const requestBody = (await readNoticeRequest(req, noticeRequestBodyLimit)) ?? await readJson(req, noticeRequestBodyLimit);
+        const { attachment, ...noticeInput } = requestBody;
+        const body = cleanViolationNotice(noticeInput);
+        const hasAttachment = Object.hasOwn(requestBody, "attachment");
         const columns = Object.keys(body);
-        if (!columns.length) return sendJson(res, 400, { error: "Provide at least one notice field to update." });
-        const [existing] = await pool.execute("SELECT id FROM `Violation_Notice` WHERE id = ?", [id]);
-        if (!existing.length) return sendJson(res, 404, { error: "Violation notice not found." });
-        await pool.execute(
-          `UPDATE \`Violation_Notice\` SET ${columns.map((key) => `\`${key}\` = ?`).join(", ")} WHERE id = ?`,
-          [...columns.map((key) => body[key]), id],
-        );
-        const [rows] = await pool.execute("SELECT * FROM `Violation_Notice` WHERE id = ?", [id]);
-        return sendJson(res, 200, rows[0]);
+        if (!columns.length && !hasAttachment) return sendJson(res, 400, { error: "Provide at least one notice field or attachment to update." });
+        const connection = await pool.getConnection();
+        let savedAttachment = null;
+        let previousAttachment = null;
+        let rows;
+        try {
+          await connection.beginTransaction();
+          const [existing] = await connection.execute("SELECT * FROM `Violation_Notice` WHERE id = ?", [id]);
+          if (!existing.length) {
+            await connection.rollback();
+            return sendJson(res, 404, { error: "Violation notice not found." });
+          }
+          previousAttachment = existing[0].attachment_storage_name;
+          if (hasAttachment && attachment !== null) {
+            savedAttachment = await saveNoticeAttachment(attachment, noticeAttachmentDir);
+          }
+          const updates = { ...body };
+          if (hasAttachment) {
+            updates["attachment_storage_name"] = savedAttachment?.storageName ?? null;
+            updates["attachment_name"] = savedAttachment?.fileName ?? null;
+            updates["attachment_type"] = savedAttachment?.contentType ?? null;
+          }
+          const updateColumns = Object.keys(updates);
+          await connection.execute(
+            `UPDATE \`Violation_Notice\` SET ${updateColumns.map((key) => `\`${key}\` = ?`).join(", ")} WHERE id = ?`,
+            [...updateColumns.map((key) => updates[key]), id],
+          );
+          [rows] = await connection.execute("SELECT * FROM `Violation_Notice` WHERE id = ?", [id]);
+          const { attachment_storage_name: _storageName, ...beforeActivity } = existing[0];
+          const { attachment_storage_name: _newStorageName, ...afterActivity } = rows[0];
+          await writeFleetActivity(connection, actor, {
+            entityType: "violation_notice",
+            entityId: id,
+            action: "update",
+            before: beforeActivity,
+            after: afterActivity,
+          });
+          await connection.commit();
+        } catch (error) {
+          await connection.rollback();
+          if (savedAttachment) await removeNoticeAttachment(savedAttachment.storageName, noticeAttachmentDir);
+          throw error;
+        } finally {
+          connection.release();
+        }
+        if (hasAttachment && previousAttachment) {
+          try {
+            await removeNoticeAttachment(previousAttachment, noticeAttachmentDir);
+          } catch (error) {
+            process.stderr.write(`Could not remove replaced notice attachment: ${error.message}\n`);
+          }
+        }
+        const { attachment_storage_name: _storageName, ...response } = rows[0];
+        return sendJson(res, 200, response);
       }
       return sendJson(res, 405, { error: "Method not allowed." });
     }
@@ -1430,12 +1910,21 @@ async function handle(req, res) {
       return sendJson(res, 200, rows);
     }
 
-    const fleetOptionsMatch = path.match(/^\/api\/fleet-options\/(customers|contracts|drivers|work-orders|toll-accounts|transponders|transactions|violations|tasks|vehicles)$/);
+    const fleetOptionsMatch = path.match(/^\/api\/fleet-options\/(customers|contracts|drivers|sites|work-orders|toll-accounts|transponders|transactions|violations|tasks|vehicles)$/);
     if (fleetOptionsMatch && req.method === "GET") {
       const optionQueries = {
         customers: "SELECT id, name AS label FROM fleet_customers WHERE status = 'Active' ORDER BY name",
         contracts: "SELECT id, contract_number AS label FROM fleet_contracts ORDER BY contract_number",
         drivers: "SELECT id, name AS label FROM fleet_drivers WHERE status = 'Active' ORDER BY name",
+        sites: `SELECT s.id, CONCAT(s.name, CASE WHEN s.address <> '' THEN CONCAT(' — ', s.address) ELSE '' END) AS label
+                FROM sites s
+                WHERE s.latitude IS NOT NULL AND s.longitude IS NOT NULL
+                  AND EXISTS (
+                    SELECT 1 FROM assets a
+                    JOIN geotab_devices d ON d.asset_id = a.id
+                    WHERE a.site_id = s.id
+                  )
+                ORDER BY s.name`,
         "work-orders": "SELECT id, title AS label FROM work_orders ORDER BY created_at DESC LIMIT 500",
         "toll-accounts": "SELECT id, CONCAT(provider, ' · ', account_reference) AS label FROM toll_accounts ORDER BY provider",
         transponders: "SELECT id, transponder_id AS label FROM toll_transponders ORDER BY transponder_id",
@@ -1458,7 +1947,10 @@ async function handle(req, res) {
       const [, resource, rawId] = fleetMatch;
       const id = rawId ? decodeURIComponent(rawId) : null;
       if (req.method === "GET" && !id) return sendJson(res, 200, await readFleetModule(resource));
-      if (["toll-payment-history", "toll-account-ledger", "toll-account-balances"].includes(resource)) return sendJson(res, 405, { error: "This imported toll history is read-only." });
+      if (["toll-payment-history", "toll-account-ledger"].includes(resource)) return sendJson(res, 405, { error: "This imported toll history is read-only." });
+      if (resource === "toll-account-balances" && req.method === "DELETE") {
+        return sendJson(res, 405, { error: "Balance snapshots cannot be deleted; edit the snapshot to correct it." });
+      }
       if (req.method === "POST" && !id) return sendJson(res, 201, await saveFleetModule(resource, null, await readJson(req), actor));
       if (req.method === "PUT" && id) return sendJson(res, 200, await saveFleetModule(resource, id, await readJson(req), actor));
       if (req.method === "DELETE" && id) return sendJson(res, 200, await deleteFleetModule(resource, id, actor));
@@ -1535,6 +2027,19 @@ async function handle(req, res) {
     if (error?.code === "ER_DUP_ENTRY") return sendJson(res, 409, { error: "A record with the same unique identifier already exists." });
     if (error?.code === "ER_NO_REFERENCED_ROW_2") return sendJson(res, 400, { error: "One of the selected linked records does not exist." });
     if (error?.code === "ER_ROW_IS_REFERENCED_2") return sendJson(res, 409, { error: "This record is still linked to other fleet records. Deactivate it instead of deleting it." });
+    if (
+      /^\/api\/fleet\/(customers|contracts)(?:\/|$)/.test(path)
+      && ["ER_BAD_FIELD_ERROR", "ER_NO_SUCH_TABLE"].includes(error?.code)
+    ) {
+      return sendJson(res, 503, {
+        error: "The customer and contract database update is missing. Run database/fleet-customer-contract-architecture-migration.sql, restart the API, then run database/reset-geotab-customers.sql to load the sample records.",
+      });
+    }
+    if (/^\/api\/violation-notices(?:\/|$)/.test(path) && error?.code === "ER_BAD_FIELD_ERROR") {
+      return sendJson(res, 503, {
+        error: "Notice attachment fields are missing. Run database/violation-notice-attachment-migration.sql and restart the API.",
+      });
+    }
     const status = Number(error?.status) || 500;
     return sendJson(res, status, { error: status === 500 ? "The request could not be completed" : error.message });
   }

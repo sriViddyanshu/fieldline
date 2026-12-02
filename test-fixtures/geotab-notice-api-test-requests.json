@@ -1,0 +1,128 @@
+[
+  {
+    "scenario": "payable",
+    "expectedOverallStatus": "VERIFIED_UNPAID_NOTICE (if location geocoding passes)",
+    "payload": {
+      "plateNumber": "TST9042",
+      "vinLast4": "7848",
+      "noticeNumber": "API-TEST-PAYABLE-1004",
+      "noticeDateTime": "2026-11-27T08:34:28.206Z",
+      "noticeIssuedAt": "2026-11-27",
+      "noticeAmount": 32.85,
+      "tollLocation": {
+        "road": "Synthetic Geotab test route",
+        "location": "Avenida Paseo de Portugal, Sa, Camposancos, A Guarda, O Baixo Miño, Pontevedra, Galicia, 36789, España",
+        "direction": "Synthetic test observation"
+      },
+      "transactionReference": "API-TEST-TX-1004",
+      "tollAccountReference": "API-TEST-ACCOUNT-1004",
+      "noticeReason": "Synthetic test case: notice is unpaid; no payment record is seeded.",
+      "locationTimeToleranceMinutes": 5
+    }
+  },
+  {
+    "scenario": "already paid",
+    "expectedOverallStatus": "NOTICE_ALREADY_PAID (if location geocoding passes)",
+    "payload": {
+      "plateNumber": "API-TEST-1008",
+      "vinLast4": "1659",
+      "noticeNumber": "API-TEST-PAID-1008",
+      "noticeDateTime": "2026-11-27T11:35:45.641Z",
+      "noticeIssuedAt": "2026-11-27",
+      "noticeAmount": 28.4,
+      "tollLocation": {
+        "road": "Synthetic Geotab test route",
+        "location": "Avinguda del Port d'Alacant, Riba-roja de Túria, el Camp de Túria, València / Valencia, Comunitat Valenciana, 46393, España",
+        "direction": "Synthetic test observation"
+      },
+      "transactionReference": "API-TEST-TX-1008",
+      "tollAccountReference": "API-TEST-ACCOUNT-1008",
+      "noticeReason": "Synthetic test case: full payment recorded after notice issue date.",
+      "locationTimeToleranceMinutes": 5
+    }
+  },
+  {
+    "scenario": "sold before passage",
+    "expectedOverallStatus": "VEHICLE_SOLD_BEFORE_EVENT",
+    "payload": {
+      "plateNumber": "API-TEST-1012",
+      "vinLast4": "6588",
+      "noticeNumber": "API-TEST-SOLD-1012",
+      "noticeDateTime": "2026-11-27T10:55:24.842Z",
+      "noticeIssuedAt": "2026-11-27",
+      "noticeAmount": 19.75,
+      "tollLocation": {
+        "road": "Synthetic Geotab test route",
+        "location": "Parque Comercial As Nasas, Rúa das Pontes, Parque Empresarial do Porto do Molle, Paradellas, Nigrán, Vigo, Pontevedra, Galicia, 36350, España",
+        "direction": "Synthetic test observation"
+      },
+      "transactionReference": "API-TEST-TX-1012",
+      "tollAccountReference": "API-TEST-ACCOUNT-1012",
+      "noticeReason": "Synthetic test case: vehicle sale event is dated before passage.",
+      "locationTimeToleranceMinutes": 5
+    }
+  },
+  {
+    "scenario": "stolen at passage",
+    "expectedOverallStatus": "POSSIBLE_STOLEN_VEHICLE",
+    "payload": {
+      "plateNumber": "API-TEST-1016",
+      "vinLast4": "4467",
+      "noticeNumber": "API-TEST-STOLEN-1016",
+      "noticeDateTime": "2026-11-27T11:33:36.882Z",
+      "noticeIssuedAt": "2026-11-27",
+      "noticeAmount": 41.2,
+      "tollLocation": {
+        "road": "Synthetic Geotab test route",
+        "location": "Avenida Paseo de Portugal, Sa, Camposancos, A Guarda, O Baixo Miño, Pontevedra, Galicia, 36789, España",
+        "direction": "Synthetic test observation"
+      },
+      "transactionReference": "API-TEST-TX-1016",
+      "tollAccountReference": "API-TEST-ACCOUNT-1016",
+      "noticeReason": "Synthetic test case: theft event precedes passage; no recovery event is seeded.",
+      "locationTimeToleranceMinutes": 5
+    }
+  },
+  {
+    "scenario": "possible duplicate",
+    "expectedOverallStatus": "POSSIBLE_DUPLICATE_NOTICE (if location geocoding passes)",
+    "payload": {
+      "plateNumber": "API-TEST-1022",
+      "vinLast4": "8825",
+      "noticeNumber": "API-TEST-DUPLICATE-1022",
+      "noticeDateTime": "2026-11-27T11:48:18.613Z",
+      "noticeIssuedAt": "2026-11-27",
+      "noticeAmount": 36.6,
+      "tollLocation": {
+        "road": "Synthetic Geotab test route",
+        "location": "Autopista Zaragoza-Mediterrània, Vimbodí i Poblet, Conca de Barberà, Tarragona, Catalunya, 43440, España",
+        "direction": "Synthetic test observation"
+      },
+      "transactionReference": "API-TEST-TX-1022",
+      "tollAccountReference": "API-TEST-ACCOUNT-1022",
+      "noticeReason": "Synthetic test case: same vehicle, passage time and amount as a prior notice.",
+      "locationTimeToleranceMinutes": 5
+    }
+  },
+  {
+    "scenario": "vehicle not associated",
+    "expectedOverallStatus": "VEHICLE_REVIEW_REQUIRED",
+    "payload": {
+      "plateNumber": "API-TEST-NO-ASSET",
+      "vinLast4": "4475",
+      "noticeNumber": "API-TEST-NO-ASSET-1029",
+      "noticeDateTime": "2026-11-27T08:56:15.171Z",
+      "noticeIssuedAt": "2026-11-27",
+      "noticeAmount": 24.0,
+      "tollLocation": {
+        "road": "Synthetic Geotab test route",
+        "location": "Avenida Paseo de Portugal, Sa, Camposancos, A Guarda, O Baixo Miño, Pontevedra, Galicia, 36789, España",
+        "direction": "Synthetic test observation"
+      },
+      "transactionReference": "API-TEST-TX-1029",
+      "tollAccountReference": "API-TEST-ACCOUNT-1029",
+      "noticeReason": "Synthetic test case: the plate is deliberately not associated with this VIN.",
+      "locationTimeToleranceMinutes": 5
+    }
+  }
+]

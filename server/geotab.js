@@ -1,7 +1,8 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import GeotabApi from "mg-api-js";
 
 const syncIntervalMs = 15 * 60 * 1000;
+const nominatimIntervalMs = 1_100;
 const odometerDiagnostics = [
   "DiagnosticOdometerId",
   "DiagnosticOBDOdometerReaderId",
@@ -9,6 +10,9 @@ const odometerDiagnostics = [
   "DiagnosticJ1708TotalVehicleDistanceId",
 ];
 let activeSync = null;
+let lastNominatimRequestAt = 0;
+const locationCache = new Map();
+const tollLocationCache = new Map();
 
 function configurationError() {
   return Object.assign(
@@ -20,7 +24,7 @@ function configurationError() {
 function schemaError(error) {
   if (error?.code === "ER_NO_SUCH_TABLE" || error?.code === "ER_BAD_FIELD_ERROR") {
     return Object.assign(
-      new Error("Geotab ingestion tables are missing. Ask a DBA to run database/geotab-ingestion-migration.sql."),
+      new Error("Geotab ingestion schema is missing or outdated. Ask a DBA to run database/geotab-ingestion-migration.sql and, for an existing installation, database/geotab-location-migration.sql, database/geotab-device-history-migration.sql, and database/geotab-site-coordinates-migration.sql."),
       { status: 503 },
     );
   }
@@ -29,6 +33,9 @@ function schemaError(error) {
 
 function safeError(error) {
   const message = error instanceof Error ? error.message : "";
+  if (error?.code === "ER_DUP_ENTRY" && message.includes("assets_vin_unique")) {
+    return "Geotab sync requires database/geotab-duplicate-vin-migration.sql. Ask a DBA to run it, then sync again.";
+  }
   if (/InvalidUserException|Incorrect login credentials/i.test(message)) {
     return "Geotab rejected the API login. Verify the API username, password, and database access.";
   }
@@ -52,6 +59,173 @@ function finiteNumber(value) {
   if (value === null || value === undefined || value === "") return null;
   const number = Number(value);
   return Number.isFinite(number) ? number : null;
+}
+
+function locationCacheKey(latitude, longitude) {
+  return `${latitude.toFixed(4)},${longitude.toFixed(4)}`;
+}
+
+async function reverseGeocode(latitude, longitude) {
+  const cacheKey = locationCacheKey(latitude, longitude);
+  if (locationCache.has(cacheKey)) return locationCache.get(cacheKey);
+
+  const url = new URL("https://nominatim.openstreetmap.org/reverse");
+  url.searchParams.set("format", "jsonv2");
+  url.searchParams.set("lat", String(latitude));
+  url.searchParams.set("lon", String(longitude));
+  url.searchParams.set("zoom", "18");
+  url.searchParams.set("addressdetails", "0");
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const waitMs = nominatimIntervalMs - (Date.now() - lastNominatimRequestAt);
+    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+    lastNominatimRequestAt = Date.now();
+
+    try {
+      const response = await fetch(url, {
+        headers: {
+          "User-Agent": process.env.GEOCODING_USER_AGENT?.trim()
+            || "Fieldline/1.0 (fleet telemetry reverse geocoding)",
+        },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) {
+        const error = Object.assign(
+          new Error(`Nominatim returned HTTP ${response.status}.`),
+          { status: response.status },
+        );
+        if (attempt < 2 && (response.status === 429 || response.status >= 500)) {
+          const retryAfter = response.headers.get("retry-after");
+          const retryAfterMs = retryAfter && Number.isFinite(Number(retryAfter))
+            ? Number(retryAfter) * 1_000
+            : retryAfter
+              ? Math.max(0, Date.parse(retryAfter) - Date.now())
+              : 0;
+          await new Promise((resolve) => setTimeout(resolve, Math.max(retryAfterMs, (attempt + 1) * 1_000)));
+          continue;
+        }
+        throw error;
+      }
+
+      const result = await response.json();
+      const locationName = typeof result?.display_name === "string"
+        ? result.display_name.trim().slice(0, 500)
+        : "";
+      if (!locationName) return null;
+
+      if (locationCache.size >= 10_000) {
+        locationCache.delete(locationCache.keys().next().value);
+      }
+      locationCache.set(cacheKey, locationName);
+      return locationName;
+    } catch (error) {
+      if (attempt === 2 || (error?.status && error.status !== 429 && error.status < 500)) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, (attempt + 1) * 1_000));
+    }
+  }
+
+  return null;
+}
+
+export async function geocodeTollLocation({ road, location, direction }) {
+  const queries = buildTollLocationQueries({ road, location, direction });
+  const cacheKey = queries.join("|").toLowerCase();
+  if (tollLocationCache.has(cacheKey)) return tollLocationCache.get(cacheKey);
+
+  for (const query of queries) {
+    const url = new URL("https://nominatim.openstreetmap.org/search");
+    url.searchParams.set("format", "jsonv2");
+    url.searchParams.set("q", query);
+    url.searchParams.set("limit", "5");
+    url.searchParams.set("addressdetails", "1");
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const waitMs = nominatimIntervalMs - (Date.now() - lastNominatimRequestAt);
+      if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+      lastNominatimRequestAt = Date.now();
+
+      try {
+        const response = await fetch(url, {
+          headers: {
+            "User-Agent": process.env.GEOCODING_USER_AGENT?.trim()
+              || "Fieldline/1.0 (fleet toll location geocoding)",
+          },
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!response.ok) {
+          const error = Object.assign(
+            new Error(`Toll location geocoding returned HTTP ${response.status}.`),
+            { status: response.status },
+          );
+          if (attempt < 2 && (response.status === 429 || response.status >= 500)) {
+            const retryAfter = response.headers.get("retry-after");
+            const retryAfterMs = retryAfter && Number.isFinite(Number(retryAfter))
+              ? Number(retryAfter) * 1_000
+              : retryAfter
+                ? Math.max(0, Date.parse(retryAfter) - Date.now())
+                : 0;
+            await new Promise((resolve) => setTimeout(resolve, Math.max(retryAfterMs, (attempt + 1) * 1_000)));
+            continue;
+          }
+          throw error;
+        }
+
+        const results = await response.json();
+        const matches = Array.isArray(results) ? results.map((result) => {
+          const latitude = Number(result.lat);
+          const longitude = Number(result.lon);
+          if (!Number.isFinite(latitude) || !Number.isFinite(longitude)
+            || latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) return null;
+          return {
+            latitude,
+            longitude,
+            displayName: typeof result.display_name === "string" ? result.display_name : null,
+            matchedName: typeof result.name === "string" ? result.name : null,
+            osmType: typeof result.osm_type === "string" ? result.osm_type : null,
+            category: typeof result.class === "string" ? result.class
+              : typeof result.category === "string" ? result.category : null,
+            type: typeof result.type === "string" ? result.type : null,
+            importance: Number.isFinite(Number(result.importance)) ? Number(result.importance) : null,
+            matchedQuery: query,
+          };
+        }).filter(Boolean) : [];
+        const result = matches[0] ?? null;
+        if (result) {
+          if (tollLocationCache.size >= 2_000) {
+            tollLocationCache.delete(tollLocationCache.keys().next().value);
+          }
+          tollLocationCache.set(cacheKey, result);
+          return result;
+        }
+        break;
+      } catch (error) {
+        if (attempt === 2 || (error?.status && error.status !== 429 && error.status < 500)) {
+          throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, (attempt + 1) * 1_000));
+      }
+    }
+  }
+  return null;
+}
+
+export function buildTollLocationQueries({ road, location, direction }) {
+  const normalizedLocation = typeof location === "string" ? location.trim() : "";
+  const normalizedDirection = typeof direction === "string" ? direction.trim() : "";
+  const normalizedRoad = typeof road === "string" ? road.trim() : "";
+  const locationWithoutDirection = normalizedDirection
+    ? normalizedLocation.replace(
+      new RegExp(`(?:\\s*[,;|/–—-]\\s*|\\s+)${normalizedDirection.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`, "i"),
+      "",
+    ).trim()
+    : normalizedLocation;
+  return [...new Set([
+    [normalizedLocation, normalizedDirection, normalizedRoad].filter(Boolean).join(", "),
+    [locationWithoutDirection, normalizedRoad].filter(Boolean).join(", "),
+    locationWithoutDirection,
+  ].filter(Boolean))];
 }
 
 function geotabVehicleType(device) {
@@ -152,46 +326,187 @@ async function fetchGeotabTelematics() {
   });
 }
 
+function geotabAssetName(device) {
+  const deviceNumber = device.deviceName?.match(/(\d+)\s*$/)?.[1]
+    || device.deviceId.match(/\d+$/)?.[0];
+  const unitNumber = deviceNumber ? deviceNumber.padStart(3, "0") : device.deviceId;
+  return `Vehicle Unit ${unitNumber}`.slice(0, 180);
+}
+
+async function findOrCreateLocationSite(connection, device) {
+  const address = typeof device.locationName === "string" ? device.locationName.trim().slice(0, 500) : "";
+  const hasCoordinates = Number.isFinite(device.latitude) && Number.isFinite(device.longitude)
+    && device.latitude >= -90 && device.latitude <= 90
+    && device.longitude >= -180 && device.longitude <= 180;
+
+  if (hasCoordinates) {
+    const [siteCountRows] = await connection.execute(
+      "SELECT COUNT(*) AS siteCount FROM sites WHERE name LIKE 'Geotab Site %' AND latitude IS NOT NULL AND longitude IS NOT NULL",
+    );
+    if (Number(siteCountRows[0]?.siteCount) >= 10) {
+      const [geotabSites] = await connection.execute(
+        `SELECT id FROM sites
+         WHERE name LIKE 'Geotab Site %' AND latitude IS NOT NULL AND longitude IS NOT NULL
+         ORDER BY POW(latitude - ?, 2) + POW(longitude - ?, 2), created_at, id
+         LIMIT 1 FOR UPDATE`,
+        [device.latitude, device.longitude],
+      );
+      if (geotabSites[0]) return geotabSites[0].id;
+    }
+  }
+
+  if (address) {
+    const [siteRows] = await connection.execute(
+      `SELECT id FROM sites
+       WHERE address <> '' AND LOWER(TRIM(address)) = LOWER(TRIM(?))
+       ORDER BY created_at, id LIMIT 1 FOR UPDATE`,
+      [address],
+    );
+    if (siteRows[0]) return siteRows[0].id;
+  }
+
+  if (!address) return null;
+
+  const [numberRows] = await connection.execute(
+    `SELECT COALESCE(MAX(CAST(SUBSTRING(name, 13) AS UNSIGNED)), 0) + 1 AS nextNumber
+     FROM sites WHERE name LIKE 'Geotab Site %'`,
+  );
+  const siteId = randomUUID();
+  const siteName = `Geotab Site ${String(numberRows[0]?.nextNumber ?? 1).padStart(2, "0")}`;
+  const siteType = Math.random() < 0.5 ? "Depot" : "Other";
+  await connection.execute(
+    `INSERT INTO sites (id, name, site_type, address, latitude, longitude, status)
+     VALUES (?, ?, ?, ?, ?, ?, 'Active')`,
+    [
+      siteId,
+      siteName,
+      siteType,
+      address,
+      hasCoordinates ? device.latitude : null,
+      hasCoordinates ? device.longitude : null,
+    ],
+  );
+  return siteId;
+}
+
 async function persistDevice(connection, device) {
   const [mappingRows] = await connection.execute(
-    "SELECT asset_id FROM geotab_devices WHERE device_id = ? FOR UPDATE",
+    `SELECT d.asset_id, d.vin, a.internal_asset_id
+     FROM geotab_devices d
+     LEFT JOIN assets a ON a.id = d.asset_id
+     WHERE d.device_id = ? FOR UPDATE`,
     [device.deviceId],
   );
   let assetId = mappingRows[0]?.asset_id ?? null;
+  if (device.deviceId.length > 74) {
+    throw new Error(`Geotab device ID ${device.deviceId} is too long to store as a Fieldline internal asset ID.`);
+  }
+  const internalId = `GEOTAB-${device.deviceId}`;
+  const assetName = geotabAssetName(device);
+  let updateExistingAsset = Boolean(assetId);
+  const geotabManaged = mappingRows[0]?.internal_asset_id?.startsWith("GEOTAB-") ?? false;
+
+  if (!assetId) {
+    const [existingAssetRows] = await connection.execute(
+      `SELECT a.id, a.internal_asset_id, d.device_id AS assigned_device_id
+       FROM assets a
+       LEFT JOIN geotab_devices d ON d.asset_id = a.id AND d.device_id <> ?
+       WHERE a.internal_asset_id = ?
+       LIMIT 1 FOR UPDATE`,
+      [device.deviceId, internalId],
+    );
+    if (existingAssetRows[0]?.assigned_device_id) {
+      const { id: assignedAssetId, internal_asset_id: assignedInternalId, assigned_device_id: assignedDeviceId } = existingAssetRows[0];
+      const assignedDeviceInternalId = `GEOTAB-${assignedDeviceId}`;
+      if (!assignedInternalId?.startsWith("GEOTAB-")) {
+        throw new Error(
+          `Vehicle ${assignedAssetId} is linked to Geotab device ${assignedDeviceId} but has a conflicting internal asset ID. Review the vehicle mapping before syncing.`,
+        );
+      }
+      await connection.execute(
+        "UPDATE assets SET internal_asset_id = ? WHERE id = ? AND internal_asset_id = ?",
+        [assignedDeviceInternalId, assignedAssetId, assignedInternalId],
+      );
+    }
+    assetId = existingAssetRows[0]?.id ?? null;
+    if (existingAssetRows[0]?.assigned_device_id) assetId = null;
+    updateExistingAsset = Boolean(assetId);
+  }
+
+  if (assetId && device.vin && mappingRows[0]?.vin && mappingRows[0].vin !== device.vin) {
+    if (!geotabManaged) {
+      throw new Error(
+        `Geotab device ${device.deviceId} changed VIN from ${mappingRows[0].vin} to ${device.vin}, but its linked vehicle is not managed by Geotab sync. Review the vehicle assignment before syncing.`,
+      );
+    }
+  }
 
   if (!assetId && device.vin) {
     const [vehicleRows] = await connection.execute(
-      `SELECT id FROM assets WHERE UPPER(TRIM(vin)) = ?
-       AND (vehicle_type IN ('Truck', 'Car', 'Trailer', 'Equipment') OR category = 'Vehicle')
-       ORDER BY created_at, id LIMIT 1 FOR UPDATE`,
+      `SELECT a.id FROM assets a
+       LEFT JOIN geotab_devices d ON d.asset_id = a.id
+       WHERE UPPER(TRIM(a.vin)) = ?
+         AND (a.vehicle_type IN ('Truck', 'Car', 'Trailer', 'Equipment') OR a.category = 'Vehicle')
+         AND d.device_id IS NULL
+       ORDER BY a.created_at, a.id LIMIT 1 FOR UPDATE`,
       [device.vin],
     );
     assetId = vehicleRows[0]?.id ?? null;
+    updateExistingAsset = Boolean(assetId);
   }
 
+  const siteId = await findOrCreateLocationSite(connection, device);
   let created = false;
   if (!assetId) {
     assetId = randomUUID();
-    const internalId = `GEOTAB-${createHash("sha256").update(device.deviceId).digest("hex").slice(0, 24)}`;
     await connection.execute(
       `INSERT INTO assets (
         id, name, category, vehicle_type, internal_asset_id, fleet_unit_number, vin,
-        manufacturer, model, serial, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'In service')`,
+        manufacturer, model, serial, site_id, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'In service')`,
       [
         assetId,
-        device.deviceName || `Geotab ${device.deviceId}`,
+        assetName,
         device.vehicleType,
         device.vehicleType,
         internalId,
-        device.deviceName,
+        assetName,
         device.vin || null,
         device.manufacturer,
         device.model,
         device.serialNumber,
+        siteId,
       ],
     );
     created = true;
+  } else if (updateExistingAsset) {
+    await connection.execute(
+      `UPDATE assets
+       SET name = ?, category = ?, vehicle_type = ?, fleet_unit_number = ?,
+         vin = COALESCE(NULLIF(?, ''), vin),
+         site_id = COALESCE(?, site_id),
+         internal_asset_id = IF(?, ?, internal_asset_id),
+         year = COALESCE(?, year),
+         manufacturer = COALESCE(NULLIF(?, ''), manufacturer),
+         model = COALESCE(NULLIF(?, ''), model),
+         serial = COALESCE(NULLIF(?, ''), serial)
+       WHERE id = ?`,
+      [
+        assetName,
+        device.vehicleType,
+        device.vehicleType,
+        assetName,
+        device.vin,
+        siteId,
+        geotabManaged,
+        internalId,
+        device.year,
+        device.manufacturer,
+        device.model,
+        device.serialNumber,
+        assetId,
+      ],
+    );
   }
 
   await connection.execute(
@@ -215,6 +530,26 @@ async function executeSync(pool, triggeredBy) {
   let connection;
   try {
     const devices = await fetchGeotabTelematics();
+    let locationLookupFailures = 0;
+    let geocoderAvailable = true;
+    for (const device of devices) {
+      device.locationName = null;
+      if (device.latitude === null || device.longitude === null) continue;
+      if (!geocoderAvailable) {
+        locationLookupFailures += 1;
+        continue;
+      }
+      try {
+        device.locationName = await reverseGeocode(device.latitude, device.longitude);
+      } catch (error) {
+        locationLookupFailures += 1;
+        process.stderr.write(
+          `Geotab reverse geocoding failed (${error?.message || "unknown error"}); coordinates were retained.\n`,
+        );
+        if (error?.status === 429 || error?.status >= 500) geocoderAvailable = false;
+      }
+    }
+
     connection = await pool.getConnection();
     await connection.beginTransaction();
 
@@ -224,13 +559,44 @@ async function executeSync(pool, triggeredBy) {
       if (created) vehiclesCreated += 1;
       await connection.execute(
         `INSERT INTO geotab_telemetry (
-          id, device_id, captured_at, latitude, longitude, speed, is_driving, location_at, odometer, odometer_at
-        ) VALUES (?, ?, CURRENT_TIMESTAMP(3), ?, ?, ?, ?, ?, ?, ?)`,
+          id, device_id, asset_id, captured_at, latitude, longitude, location_name, speed, is_driving,
+          location_at, odometer, odometer_at
+        ) VALUES (?, ?, ?, CURRENT_TIMESTAMP(3), ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           randomUUID(),
           device.deviceId,
+          assetId,
           device.latitude,
           device.longitude,
+          device.locationName,
+          device.speed,
+          device.isDriving,
+          device.locationAt ? new Date(device.locationAt) : null,
+          device.odometer,
+          device.odometerAt ? new Date(device.odometerAt) : null,
+        ],
+      );
+      await connection.execute(
+        `INSERT INTO geotab_device_snapshots (
+          id, sync_run_id, device_id, asset_id, device_name, serial_number, vin, vehicle_type,
+          manufacturer, model, year, latitude, longitude, location_name, speed, is_driving,
+          location_at, odometer, odometer_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          randomUUID(),
+          runId,
+          device.deviceId,
+          assetId,
+          device.deviceName,
+          device.serialNumber,
+          device.vin,
+          device.vehicleType,
+          device.manufacturer,
+          device.model,
+          device.year,
+          device.latitude,
+          device.longitude,
+          device.locationName,
           device.speed,
           device.isDriving,
           device.locationAt ? new Date(device.locationAt) : null,
@@ -256,6 +622,11 @@ async function executeSync(pool, triggeredBy) {
        WHERE id = ?`,
       [result.devicesSeen, result.vehiclesCreated, result.telemetrySaved, runId],
     );
+    if (locationLookupFailures) {
+      process.stderr.write(
+        `Geotab reverse geocoding failed for ${locationLookupFailures} device(s); coordinates were retained.\n`,
+      );
+    }
     return result;
   } catch (error) {
     if (connection) {
@@ -292,7 +663,7 @@ export async function getGeotabOverview(pool) {
       `SELECT d.device_id AS deviceId, d.device_name AS deviceName, d.serial_number AS serialNumber,
          d.vin, d.vehicle_type AS vehicleType, d.last_seen_at AS lastSeenAt,
          a.id AS assetId, a.name AS assetName,
-         t.latitude, t.longitude, t.speed, t.is_driving AS isDriving,
+         t.latitude, t.longitude, t.location_name AS locationName, t.speed, t.is_driving AS isDriving,
          t.location_at AS locationAt, t.odometer, t.odometer_at AS odometerAt,
          t.captured_at AS capturedAt
        FROM geotab_devices d
@@ -309,6 +680,17 @@ export async function getGeotabOverview(pool) {
          error_message AS errorMessage, started_at AS startedAt, completed_at AS completedAt
        FROM geotab_sync_runs ORDER BY started_at DESC LIMIT 20`,
     );
+    const [snapshots] = await pool.query(
+      `SELECT s.id, s.sync_run_id AS syncRunId, s.device_id AS deviceId,
+         s.asset_id AS assetId, a.name AS assetName, s.device_name AS deviceName,
+         s.serial_number AS serialNumber, s.vin, s.vehicle_type AS vehicleType,
+         s.latitude, s.longitude, s.location_name AS locationName, s.speed,
+         s.is_driving AS isDriving, s.location_at AS locationAt, s.odometer,
+         s.odometer_at AS odometerAt, s.captured_at AS capturedAt
+       FROM geotab_device_snapshots s
+       LEFT JOIN assets a ON a.id = s.asset_id
+       ORDER BY s.captured_at DESC, s.id DESC LIMIT 100`,
+    );
     return {
       devices: devices.map((device) => ({
         ...device,
@@ -317,6 +699,14 @@ export async function getGeotabOverview(pool) {
         speed: finiteNumber(device.speed),
         odometer: finiteNumber(device.odometer),
         isDriving: device.isDriving === null ? null : Boolean(device.isDriving),
+      })),
+      snapshots: snapshots.map((snapshot) => ({
+        ...snapshot,
+        latitude: finiteNumber(snapshot.latitude),
+        longitude: finiteNumber(snapshot.longitude),
+        speed: finiteNumber(snapshot.speed),
+        odometer: finiteNumber(snapshot.odometer),
+        isDriving: snapshot.isDriving === null ? null : Boolean(snapshot.isDriving),
       })),
       runs,
     };

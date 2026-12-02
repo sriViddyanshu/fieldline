@@ -1,7 +1,9 @@
 import { CommonModule } from "@angular/common";
 import { HttpClient } from "@angular/common/http";
-import { Component, OnInit, inject } from "@angular/core";
+import { Component, ElementRef, OnInit, ViewChild, inject } from "@angular/core";
 import { FormsModule } from "@angular/forms";
+import { TableScrollComponent } from "../../shared/table-scroll.component";
+import { formatDateInput, formatDateOnly, formatTimestamp, formatTimestampInput } from "../../shared/date-display";
 
 type VehicleRow = Record<string, string | number | null>;
 type HistoryKey = "ownership" | "registrations" | "assignments" | "events" | "mileage" | "documents" | "activity";
@@ -71,7 +73,7 @@ const HISTORY: HistorySection[] = [
     columns: [{ key: "plate_number", label: "Plate" }, { key: "issuing_state", label: "State" }, { key: "plate_type", label: "Type" }, { key: "registration_expiration", label: "Expires" }, { key: "effective_start", label: "From" }, { key: "effective_end", label: "Through" }, { key: "document_id", label: "Document" }],
   },
   {
-    key: "assignments", label: "Assignments", singular: "assignment",
+    key: "assignments", label: "Customer & driver", singular: "assignment",
     fields: [
       { key: "assignment_status", label: "Assignment", options: ["Assigned", "Unassigned", "Ended", "Suspended"], required: true },
       { key: "customer", label: "Customer" }, { key: "contract", label: "Contract" },
@@ -82,7 +84,7 @@ const HISTORY: HistorySection[] = [
       { key: "handover_notes", label: "Handover record", type: "textarea" },
       { key: "handover_document_id", label: "Handover document", options: [] },
     ],
-    columns: [{ key: "assignment_status", label: "Assignment" }, { key: "customer", label: "Customer" }, { key: "assigned_driver", label: "Driver" }, { key: "driver_pool", label: "Pool" }, { key: "branch", label: "Branch" }, { key: "yard", label: "Yard" }, { key: "assignment_start", label: "From" }, { key: "assignment_end", label: "Through" }, { key: "handover_document_id", label: "Handover doc" }],
+    columns: [{ key: "assignment_status", label: "Assignment" }, { key: "customer", label: "Customer" }, { key: "contract", label: "Contract" }, { key: "assigned_driver", label: "Driver" }, { key: "assignment_start", label: "From" }, { key: "assignment_end", label: "Through" }],
   },
   {
     key: "events", label: "Status & events", singular: "event",
@@ -129,7 +131,7 @@ const HISTORY: HistorySection[] = [
 @Component({
   selector: "fieldline-vehicles-page",
   standalone: true,
-  imports: [CommonModule, FormsModule],
+  imports: [CommonModule, FormsModule, TableScrollComponent],
   template: `
     <section class="page">
       <header class="page-head">
@@ -141,40 +143,57 @@ const HISTORY: HistorySection[] = [
         <button class="primary" type="button" (click)="openVehicleForm()">＋ Add vehicle</button>
       </div>
       <p *ngIf="errorMessage" class="notice error" role="alert">{{ errorMessage }}</p>
-      <article class="panel table-panel">
-        <table *ngIf="filteredVehicles.length; else noVehicles">
-          <thead><tr><th>Vehicle</th><th>Asset ID / unit</th><th>Year · make · model</th><th>VIN</th><th>Lifecycle</th><th>Site</th><th>Actions</th></tr></thead>
-          <tbody><tr *ngFor="let vehicle of filteredVehicles">
-            <td><strong>{{ display(vehicle["name"]) }}</strong><small class="cell-subtitle">{{ vehicleTypeLabel(vehicle) }}</small></td>
-            <td>{{ display(vehicle["internal_asset_id"]) }}<small class="cell-subtitle">{{ display(vehicle["fleet_unit_number"]) }}</small></td>
-            <td>{{ yearMakeModel(vehicle) }}</td><td>{{ display(vehicle["vin"]) }}</td>
-            <td><span class="state">{{ display(vehicle["status"]) }}</span></td><td>{{ display(vehicle["site_name"]) }}</td>
-            <td class="actions-cell"><button class="text-button" type="button" (click)="selectVehicle(vehicle)">Manage</button><button class="text-button" type="button" (click)="openVehicleForm(vehicle)">Edit</button></td>
-          </tr></tbody>
-        </table>
+      <details class="panel table-panel vehicles-table-panel collapsible-panel" open>
+        <summary class="section-summary"><strong>Vehicles ({{ filteredVehicles.length }})</strong><span class="section-toggle-label"></span></summary>
+        <fieldline-table-scroll>
+          <table class="vehicles-table" *ngIf="filteredVehicles.length; else noVehicles">
+            <colgroup>
+              <col class="vehicles-col-name">
+              <col class="vehicles-col-customer">
+              <col class="vehicles-col-driver">
+              <col class="vehicles-col-asset-id">
+              <col class="vehicles-col-model">
+              <col class="vehicles-col-vin">
+              <col class="vehicles-col-status">
+              <col class="vehicles-col-site">
+              <col class="vehicles-col-actions">
+            </colgroup>
+            <thead><tr><th>Vehicle</th><th>Customer</th><th>Assigned driver</th><th>Asset ID / unit</th><th>Year · make · model</th><th>VIN</th><th>Lifecycle</th><th>Site</th><th>Actions</th></tr></thead>
+            <tbody><tr *ngFor="let vehicle of filteredVehicles">
+              <td><strong>{{ display(vehicle["name"]) }}</strong><small class="cell-subtitle">{{ vehicleTypeLabel(vehicle) }}</small></td>
+              <td>{{ display(vehicle["customer_name"]) === "—" ? "No customer contract" : display(vehicle["customer_name"]) }}</td>
+              <td>{{ display(vehicle["assigned_driver_name"]) === "—" ? "No driver assigned" : display(vehicle["assigned_driver_name"]) }}</td>
+              <td>{{ display(vehicle["internal_asset_id"]) }}<small class="cell-subtitle">{{ display(vehicle["fleet_unit_number"]) }}</small></td>
+              <td>{{ yearMakeModel(vehicle) }}</td><td class="vehicle-vin">{{ display(vehicle["vin"]) }}</td>
+              <td><span class="state">{{ display(vehicle["status"]) }}</span></td><td>{{ display(vehicle["site_name"]) }}</td>
+              <td class="actions-cell"><button class="text-button" type="button" (click)="selectVehicle(vehicle)">Manage</button><button class="text-button" type="button" (click)="openVehicleForm(vehicle)">Edit</button></td>
+            </tr></tbody>
+          </table>
+        </fieldline-table-scroll>
         <ng-template #noVehicles><div class="empty-state"><div class="empty-icon">＋</div><h3>{{ filterText ? "No matching vehicles" : "No vehicles yet" }}</h3><p>Register trucks, cars, trailers, and equipment. Legacy Device and Other records remain stored but are not shown here.</p><button class="secondary" type="button" (click)="openVehicleForm()">Add vehicle</button></div></ng-template>
-      </article>
+      </details>
 
-      <article class="panel vehicle-detail" *ngIf="selectedVehicle">
-        <div class="panel-head vehicle-detail-head">
-          <div><p class="eyebrow">VEHICLE RECORD</p><h2>{{ display(selectedVehicle["name"]) }}</h2><p>{{ display(selectedVehicle["internal_asset_id"]) }} · {{ yearMakeModel(selectedVehicle) }} · {{ display(selectedVehicle["status"]) }}</p></div>
-          <button type="button" class="secondary" (click)="selectedVehicle = null">Close details</button>
-        </div>
+      <details #vehicleDetail class="panel vehicle-detail collapsible-panel" *ngIf="selectedVehicle" open>
+        <summary class="section-summary"><span><small class="eyebrow">VEHICLE RECORD</small><strong>{{ display(selectedVehicle["name"]) }}</strong><small>{{ display(selectedVehicle["internal_asset_id"]) }} · {{ yearMakeModel(selectedVehicle) }} · {{ display(selectedVehicle["status"]) }}</small></span><span class="section-toggle-label"></span></summary>
+        <button type="button" class="secondary vehicle-detail-close" (click)="selectedVehicle = null">Close details</button>
         <div class="vehicle-tabs" role="tablist" aria-label="Vehicle details">
           <button *ngFor="let section of historySections" type="button" role="tab" [attr.aria-selected]="activeHistory === section.key" [class.active]="activeHistory === section.key" (click)="selectHistory(section)">{{ section.label }}</button>
         </div>
-        <div class="toolbar detail-toolbar"><div><h3>{{ activeSection.label }}</h3><p class="lede">{{ activeHistory === "activity" ? "Append-only changes for this vehicle and its linked fleet records." : "Effective-dated records are retained so prior fleet history remains available." }}</p></div><button *ngIf="activeHistory !== 'activity'" class="primary" type="button" (click)="openHistoryForm()">＋ Add {{ activeSection.singular }}</button></div>
-        <article class="panel table-panel history-table">
-          <table *ngIf="historyRows.length; else noHistory">
-            <thead><tr><th *ngFor="let column of activeSection.columns">{{ column.label }}</th><th *ngIf="activeHistory !== 'activity'" class="actions-heading">Actions</th></tr></thead>
-            <tbody><tr *ngFor="let row of historyRows"><td *ngFor="let column of activeSection.columns">
-              <ng-container *ngIf="column.key === 'file_url' && row[column.key]; else textValue"><a [href]="safeLink(row[column.key])" target="_blank" rel="noopener noreferrer">Open document</a></ng-container>
-              <ng-template #textValue>{{ column.key === "change_data" ? activitySummary(row[column.key]) : display(row[column.key]) }}</ng-template>
-            </td><td *ngIf="activeHistory !== 'activity'" class="actions-cell"><button class="text-button" type="button" (click)="openHistoryForm(row)">Edit</button><button class="text-button danger-text" type="button" (click)="removeHistory(row)">Delete</button></td></tr></tbody>
-          </table>
-          <ng-template #noHistory><div class="empty-state compact-empty"><h3>No {{ activeSection.label.toLowerCase() }} recorded</h3><p>Add a record to start this vehicle's history.</p></div></ng-template>
-        </article>
-      </article>
+        <div class="toolbar detail-toolbar"><div><h3>{{ activeSection.label }}</h3><p class="lede">{{ activeHistory === "activity" ? "Append-only changes for this vehicle and its linked fleet records." : activeHistory === "assignments" ? "Customer and contract come from the active contract; driver comes from the current driver assignment." : "Effective-dated records are retained so prior fleet history remains available." }}</p></div><button *ngIf="activeHistory !== 'activity' && activeHistory !== 'assignments'" class="primary" type="button" (click)="openHistoryForm()">＋ Add {{ activeSection.singular }}</button></div>
+        <details class="panel table-panel history-table collapsible-panel" open>
+          <summary class="section-summary"><strong>{{ activeSection.label }} ({{ historyRows.length }})</strong><span class="section-toggle-label"></span></summary>
+          <fieldline-table-scroll>
+            <table *ngIf="historyRows.length; else noHistory">
+              <thead><tr><th *ngFor="let column of activeSection.columns">{{ column.label }}</th><th *ngIf="activeHistory !== 'activity' && activeHistory !== 'assignments'" class="actions-heading">Actions</th></tr></thead>
+              <tbody><tr *ngFor="let row of historyRows"><td *ngFor="let column of activeSection.columns" [class.table-nowrap]="isDateColumn(column.key)">
+                <ng-container *ngIf="column.key === 'file_url' && row[column.key]; else textValue"><a [href]="safeLink(row[column.key])" target="_blank" rel="noopener noreferrer">Open document</a></ng-container>
+                <ng-template #textValue>{{ column.key === "change_data" ? activitySummary(row[column.key]) : column.key === "assigned_driver" && !row[column.key] ? "No driver assigned" : historyValue(column.key, row[column.key]) }}</ng-template>
+              </td><td *ngIf="activeHistory !== 'activity' && activeHistory !== 'assignments'" class="actions-cell"><button class="text-button" type="button" (click)="openHistoryForm(row)">Edit</button><button class="text-button danger-text" type="button" (click)="removeHistory(row)">Delete</button></td></tr></tbody>
+            </table>
+          </fieldline-table-scroll>
+          <ng-template #noHistory><div class="empty-state compact-empty"><h3>{{ activeHistory === "assignments" ? "No customer contract or driver assignment linked" : "No " + activeSection.label.toLowerCase() + " recorded" }}</h3><p>{{ activeHistory === "assignments" ? "Link this vehicle through a customer contract or driver assignment to show it here." : "Add a record to start this vehicle's history." }}</p></div></ng-template>
+        </details>
+      </details>
 
       <div class="modal-backdrop" *ngIf="vehicleFormOpen" (click)="closeVehicleForm()">
         <form class="modal fleet-modal" (ngSubmit)="saveVehicle()" (click)="$event.stopPropagation()">
@@ -211,6 +230,7 @@ const HISTORY: HistorySection[] = [
 })
 export class VehiclesPageComponent implements OnInit {
   private readonly http = inject(HttpClient);
+  @ViewChild("vehicleDetail") private vehicleDetail?: ElementRef<HTMLElement>;
   readonly historySections = HISTORY;
   readonly vehicleFields = VEHICLE_FIELDS;
   readonly currentYear = new Date().getFullYear();
@@ -274,6 +294,19 @@ export class VehiclesPageComponent implements OnInit {
   selectVehicle(vehicle: VehicleRow): void {
     this.selectedVehicle = vehicle;
     this.selectHistory(this.historySections[0]);
+    window.setTimeout(() => this.vehicleDetail?.nativeElement.scrollIntoView({ behavior: "smooth", block: "start" }));
+  }
+
+  isDateColumn(key: string): boolean {
+    const type = this.activeSection.fields.find((field) => field.key === key)?.type;
+    return type === "date" || type === "datetime-local" || key.endsWith("_at") || key.endsWith("_date") || /^effective_(?:start|end)$/.test(key);
+  }
+
+  historyValue(key: string, value: unknown): string {
+    const type = this.activeSection.fields.find((field) => field.key === key)?.type;
+    if (type === "date" || key.endsWith("_date") || /^effective_(?:start|end)$/.test(key)) return formatDateOnly(value);
+    if (type === "datetime-local" || /(?:_at|_start|_end)$/.test(key)) return formatTimestamp(value);
+    return this.display(value);
   }
 
   selectHistory(section: HistorySection): void {
@@ -295,7 +328,7 @@ export class VehiclesPageComponent implements OnInit {
   openVehicleForm(vehicle: VehicleRow | null = null): void {
     this.editingVehicle = vehicle;
     this.vehicleDraft = {};
-    for (const field of this.vehicleFields) this.vehicleDraft[field.key] = this.formValue(field.key, vehicle?.[field.key]);
+    for (const field of this.vehicleFields) this.vehicleDraft[field.key] = this.formValue(field.key, vehicle?.[field.key], field.type);
     if (!vehicle) this.vehicleDraft["status"] = "In service";
     this.errorMessage = "";
     this.vehicleFormOpen = true;
@@ -326,7 +359,7 @@ export class VehiclesPageComponent implements OnInit {
   openHistoryForm(row: VehicleRow | null = null): void {
     this.editingHistory = row;
     this.historyDraft = {};
-    for (const field of this.activeSection.fields) this.historyDraft[field.key] = this.formValue(field.key, row?.[field.key]);
+    for (const field of this.activeSection.fields) this.historyDraft[field.key] = this.formValue(field.key, row?.[field.key], field.type);
     if (!row) {
       if (this.activeHistory === "assignments") this.historyDraft["assignment_status"] = "Assigned";
       if (this.activeHistory === "mileage") this.historyDraft["unit"] = "km";
@@ -378,12 +411,11 @@ export class VehiclesPageComponent implements OnInit {
     });
   }
 
-  private formValue(key: string, value: unknown): string {
+  private formValue(key: string, value: unknown, type?: string): string {
     if (value == null) return "";
-    const text = String(value);
-    if (key.endsWith("_at") || key.startsWith("reported_") || key.startsWith("assignment_")) return text.replace(" ", "T").slice(0, 16);
-    if (key.endsWith("_date") || key === "effective_start" || key === "effective_end") return text.slice(0, 10);
-    return text;
+    if (type === "datetime-local" || key.endsWith("_at") || key.startsWith("reported_") || key.startsWith("assignment_")) return formatTimestampInput(value);
+    if (type === "date" || key.endsWith("_date") || key === "effective_start" || key === "effective_end") return formatDateInput(value);
+    return String(value);
   }
 
   activitySummary(value: unknown): string {
@@ -402,7 +434,7 @@ export class VehiclesPageComponent implements OnInit {
     }
     return Object.entries(record).map(([field, change]) => {
       const pair = change as { before?: unknown; after?: unknown };
-      return `${field}: ${this.display(pair.before)} → ${this.display(pair.after)}`;
+      return `${field}: ${this.historyValue(field, pair.before)} → ${this.historyValue(field, pair.after)}`;
     }).join("; ") || "No field changes";
   }
 

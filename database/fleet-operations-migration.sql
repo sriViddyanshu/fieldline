@@ -4,6 +4,7 @@ CREATE TABLE IF NOT EXISTS fleet_customers (
   id CHAR(36) PRIMARY KEY,
   account_number VARCHAR(100) NULL,
   name VARCHAR(180) NOT NULL,
+  operating_site_id CHAR(36) NULL,
   operating_location VARCHAR(240) NOT NULL DEFAULT '',
   contact_name VARCHAR(160) NOT NULL DEFAULT '',
   email VARCHAR(254) NOT NULL DEFAULT '',
@@ -11,7 +12,9 @@ CREATE TABLE IF NOT EXISTS fleet_customers (
   status VARCHAR(30) NOT NULL DEFAULT 'Active',
   created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-  UNIQUE KEY fleet_customers_account_unique (account_number)
+  UNIQUE KEY fleet_customers_account_unique (account_number),
+  KEY fleet_customers_operating_site_idx (operating_site_id),
+  CONSTRAINT fleet_customers_operating_site_fk FOREIGN KEY (operating_site_id) REFERENCES sites(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 CREATE TABLE IF NOT EXISTS fleet_contracts (
@@ -31,6 +34,16 @@ CREATE TABLE IF NOT EXISTS fleet_contracts (
   updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   UNIQUE KEY fleet_contracts_customer_number_unique (customer_id, contract_number),
   CONSTRAINT fleet_contracts_customer_fk FOREIGN KEY (customer_id) REFERENCES fleet_customers(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS fleet_contract_vehicles (
+  contract_id CHAR(36) NOT NULL,
+  vehicle_id CHAR(36) NOT NULL,
+  created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (contract_id, vehicle_id),
+  KEY fleet_contract_vehicles_vehicle_idx (vehicle_id, contract_id),
+  CONSTRAINT fleet_contract_vehicles_contract_fk FOREIGN KEY (contract_id) REFERENCES fleet_contracts(id) ON DELETE CASCADE,
+  CONSTRAINT fleet_contract_vehicles_vehicle_fk FOREIGN KEY (vehicle_id) REFERENCES assets(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 CREATE TABLE IF NOT EXISTS fleet_drivers (
@@ -69,6 +82,7 @@ CREATE TABLE IF NOT EXISTS fleet_driver_assignments (
 
 CREATE TABLE IF NOT EXISTS toll_accounts (
   id CHAR(36) PRIMARY KEY,
+  customer_id CHAR(36) NULL,
   provider VARCHAR(180) NOT NULL,
   authority VARCHAR(180) NOT NULL DEFAULT '',
   account_reference VARCHAR(120) NOT NULL,
@@ -90,7 +104,9 @@ CREATE TABLE IF NOT EXISTS toll_accounts (
   notes VARCHAR(1000) NOT NULL DEFAULT '',
   created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-  UNIQUE KEY toll_accounts_reference_unique (provider, account_reference)
+  UNIQUE KEY toll_accounts_reference_unique (provider, account_reference),
+  KEY toll_accounts_customer_idx (customer_id),
+  CONSTRAINT toll_accounts_customer_fk FOREIGN KEY (customer_id) REFERENCES fleet_customers(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 CREATE TABLE IF NOT EXISTS toll_transponders (
